@@ -58,6 +58,25 @@ describe('update placement', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it.each([
+    { rule: 'exclude: [claude-code]', flags: [] },
+    { rule: 'include: [codex]', flags: ['--copy'] },
+  ])('respects $rule when restoring a missing skill', ({ rule, flags }) => {
+    writeFileSync(join(project, 'skills.config.yaml'), `agents:\n  ${rule}\n`);
+    const added = runCli(['add', pathToFileURL(repo).href, '-a', 'codex', '-y', ...flags], project);
+    expect(added.exitCode, added.stderr).toBe(0);
+    rmSync(join(project, '.agents', 'skills', 'alpha'), { recursive: true });
+
+    const updated = runCli(['update', '-p', '-y'], project);
+    expect(updated.exitCode, updated.stderr).toBe(0);
+    expect(skillMd('.agents/skills/alpha')).toContain('v1');
+    const lock = JSON.parse(readFileSync(join(project, 'skills-lock.json'), 'utf8'));
+    expect(lock.skills.alpha).toBeDefined();
+    expect(() => lstatSync(join(project, '.claude', 'skills', 'alpha'))).toThrow(
+      expect.objectContaining({ code: 'ENOENT' })
+    );
+  });
+
   it('refreshes a root-only Eve install alongside Universal without adding other agents', () => {
     mkdirSync(join(project, 'agent'), { recursive: true });
     writeFileSync(join(project, 'package.json'), JSON.stringify({ dependencies: { eve: '1' } }));
@@ -71,6 +90,48 @@ describe('update placement', () => {
     expect(existsSync(join(project, '.continue', 'skills', 'alpha'))).toBe(false);
     expect(skillMd('.agents/skills/alpha')).toContain('v2');
     expect(skillMd('agent/skills/alpha')).toContain('v2');
+  });
+
+  it('refreshes a copied agent skill after install --copy without recording the mode', () => {
+    mkdirSync(join(project, '.continue'));
+    const added = runCli(
+      [
+        'add',
+        pathToFileURL(repo).href,
+        '--skill',
+        'alpha',
+        '-a',
+        'claude-code',
+        'continue',
+        'universal',
+        '-y',
+      ],
+      project
+    );
+    expect(added.exitCode, added.stderr).toBe(0);
+    expect(lstatSync(join(project, '.claude/skills/alpha')).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(project, '.continue/skills/alpha')).isSymbolicLink()).toBe(true);
+    const lockPath = join(project, 'skills-lock.json');
+    const before = readFileSync(lockPath, 'utf8');
+    const restored = runCli(['install', '--copy', '-a', 'claude-code'], project);
+    expect(restored.exitCode, restored.stderr).toBe(0);
+    expect(lstatSync(join(project, '.claude/skills/alpha')).isDirectory()).toBe(true);
+    expect(readFileSync(lockPath, 'utf8')).toBe(before);
+    expect(JSON.parse(before).skills.alpha.installMode).toBeUndefined();
+    expect(skillMd('.claude/skills/alpha')).toContain('v1');
+    expect(skillMd('.agents/skills/alpha')).toContain('v1');
+
+    mkdirSync(join(project, '.adal'));
+    publish('v2');
+    expect(runCli(['update', '-y'], project).exitCode).toBe(0);
+
+    expect(skillMd('.agents/skills/alpha')).toContain('v2');
+    expect(skillMd('.claude/skills/alpha')).toContain('v2');
+    expect(skillMd('.continue/skills/alpha')).toContain('v2');
+    expect(lstatSync(join(project, '.continue/skills/alpha')).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(project, '.claude/skills/alpha')).isSymbolicLink()).toBe(false);
+    expect(existsSync(join(project, '.adal/skills/alpha'))).toBe(false);
+    expect(JSON.parse(readFileSync(lockPath, 'utf8')).skills.alpha.installMode).toBeUndefined();
   });
 
   it('refreshes independent copies for well-known --copy installs', async () => {

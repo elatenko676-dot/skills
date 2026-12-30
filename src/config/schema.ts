@@ -18,6 +18,11 @@ export type ConfigLayer = 'local' | 'global' | 'file';
 
 export const GLOBAL_ONLY_KEYS = new Set<string>(['scope', 'telemetry', 'audit', 'git']);
 
+/** A positive minimum age requires verification unless explicitly disabled. */
+export function requiresVerifiedCommit(git?: GitConfig): boolean {
+  return git?.verifiedOnly ?? (git?.minimumAge ?? 0) > 0;
+}
+
 export function isGlobalOnlyKeyPath(key: string): boolean {
   const topLevel = key.split('.')[0]!;
   return GLOBAL_ONLY_KEYS.has(topLevel);
@@ -41,11 +46,10 @@ export const TOP_LEVEL_CONFIG_KEYS = [
 ] as const;
 
 export const AUDIT_SUBKEYS = ['enabled', 'exclude'] as const;
-export const GIT_SUBKEYS = ['submodules'] as const;
+export const GIT_SUBKEYS = ['submodules', 'minimumAge', 'verifiedOnly'] as const;
 export const AGENTS_SUBKEYS = ['include', 'exclude', 'default'] as const;
 export const WELL_KNOWN_SUBKEYS = ['maxIndexSize'] as const;
 
-/** All dot-path keys accepted by `skills config get / set / unset`. */
 export const CONFIG_KEY_PATHS = [
   'scope',
   'telemetry',
@@ -61,6 +65,8 @@ export const CONFIG_KEY_PATHS = [
   'duplicates',
   'symlinks',
   'git.submodules',
+  'git.minimumAge',
+  'git.verifiedOnly',
   'agents.include',
   'agents.exclude',
   'agents.default',
@@ -162,12 +168,7 @@ export interface ValidatedConfig {
   warnings: Diagnostic<unknown>[];
 }
 
-/**
- * Validate a parsed YAML root value against the `SkillsConfig` schema.
- * Throws `SKILLS_CONFIG_PARSE_ERROR` when the root is not a mapping (or empty).
- * Emits non-fatal warnings and ignores unknown keys, global-only keys in local
- * config, and invalid/unsupported field values.
- */
+/** Validate parsed YAML mapping against `SkillsConfig`; warns and drops unknown, disallowed-scope, or invalid keys. */
 export function validateRawConfig(
   raw: unknown,
   options: { path: string; layer: ConfigLayer }
@@ -415,7 +416,29 @@ export function validateRawConfig(
               );
               continue;
             }
-            if (subKey === 'submodules') {
+            if (subKey === 'minimumAge') {
+              if (typeof subValue === 'number' && Number.isSafeInteger(subValue) && subValue >= 0) {
+                gitObj.minimumAge = subValue;
+              } else {
+                warnings.push(
+                  diagnostics.SKILLS_CONFIG_INVALID_VALUE({
+                    path,
+                    key: 'git.minimumAge',
+                    expected: 'a non-negative integer in minutes',
+                  })
+                );
+              }
+            } else if (subKey === 'verifiedOnly') {
+              if (typeof subValue === 'boolean') gitObj.verifiedOnly = subValue;
+              else
+                warnings.push(
+                  diagnostics.SKILLS_CONFIG_INVALID_VALUE({
+                    path,
+                    key: 'git.verifiedOnly',
+                    expected: 'true or false',
+                  })
+                );
+            } else if (subKey === 'submodules') {
               if (subValue === 'same-host' || subValue === 'all') {
                 gitObj.submodules = subValue;
               } else {
@@ -429,7 +452,7 @@ export function validateRawConfig(
               }
             }
           }
-          if (gitObj.submodules !== undefined) {
+          if (Object.keys(gitObj).length) {
             config.git = gitObj;
           }
         } else {
@@ -530,7 +553,6 @@ export function validateRawConfig(
   return { config, warnings };
 }
 
-/** Normalize `audit` (`boolean | AuditConfig | undefined`) into `{ enabled?, exclude? }`. */
 export function normalizeAuditFields(value: boolean | AuditConfig | undefined): AuditConfig {
   if (value === undefined) return {};
   if (typeof value === 'boolean') return { enabled: value };
@@ -540,10 +562,6 @@ export function normalizeAuditFields(value: boolean | AuditConfig | undefined): 
   };
 }
 
-/**
- * Whether a source (`owner/repo`) or skill (`owner/repo@skill`) is excluded
- * from security audit warnings by `audit.exclude`.
- */
 export function isAuditExcluded(
   exclude: readonly string[] | undefined,
   ownerRepo: string,

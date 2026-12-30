@@ -1,5 +1,6 @@
 import { execFileSync } from 'child_process';
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -69,6 +70,63 @@ describe('sync command', () => {
     }
   });
 
+  describe('configured agents', () => {
+    const codexOnly = 'include: [codex]';
+
+    function sync(agents: string, flags: string[] = []) {
+      declareDeps(['lib']);
+      writeSkill(join(createPackage('lib'), 'skills', 'demo'), 'demo');
+      writeFileSync(join(testDir, 'skills.config.yaml'), `agents: {${agents}}\n`);
+
+      const result = runCli(['sync', ...flags], testDir, { AI_AGENT: 'codex' });
+      expect(result.stdout).toContain('demo from lib');
+      expect(result.stdout).toContain('Agent detected');
+      return result;
+    }
+
+    it.each([
+      { name: 'the allowed host', agents: codexOnly },
+      { name: 'an excluded universal agent', agents: 'exclude: [cursor]' },
+    ])('syncs with $name', ({ agents }) => {
+      const result = sync(agents);
+
+      expect(result.exitCode, result.stdout).toBe(0);
+      expect(readFileSync(join(testDir, '.agents', 'skills', 'demo', 'SKILL.md'), 'utf-8')).toBe(
+        skillMd('demo')
+      );
+      const lock = JSON.parse(readFileSync(join(testDir, 'skills-lock.json'), 'utf-8'));
+      expect(lock.skills.demo).toMatchObject({
+        source: 'lib',
+        sourceType: 'node_modules',
+        version: '1.0.0',
+        skillPath: 'skills/demo/SKILL.md',
+      });
+    });
+
+    it.each([
+      {
+        name: 'rejects an explicit disallowed agent',
+        agents: codexOnly,
+        flags: ['-y', '-a', 'claude-code'],
+        code: 'SKILLS_AGENT_NOT_ALLOWED',
+      },
+      {
+        name: 'does not fall back to defaults when all host candidates are filtered out',
+        agents: 'include: [claude-code], default: [claude-code]',
+        flags: [],
+        code: 'SKILLS_NO_TARGET_AGENTS',
+      },
+    ])('$name', ({ agents, flags, code }) => {
+      const result = sync(agents, flags);
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toContain(code);
+      for (const path of ['.agents', '.claude', 'skills-lock.json']) {
+        expect(existsSync(join(testDir, path))).toBe(false);
+      }
+    });
+  });
+
   describe('root package.json', () => {
     it('does nothing on a first sync without a package.json', () => {
       writeSkill(createPackage('orphan-pkg'), 'orphan-skill');
@@ -107,7 +165,7 @@ describe('sync command', () => {
         const result = runCli(['sync', '-y'], testDir);
 
         expect(result.exitCode).toBe(1);
-        expect(result.stdout).toContain('SKILLS_INVALID_ROOT_PACKAGE_JSON');
+        expect(result.stdout).toContain('SKILLS_INVALID_PACKAGE_JSON');
         expect(result.stdout).toContain(manifest);
         expect(result.stdout).toContain(reason);
         for (const secret of forbidden ?? []) {
@@ -169,13 +227,11 @@ describe('sync command', () => {
 
     it('creates a named agent directory with --copy', () => {
       declareDeps(['my-lib']);
-      writeSkill(join(createPackage('my-lib'), 'skills', 'windsurf-copy'), 'windsurf-copy');
+      writeSkill(join(createPackage('my-lib'), 'skills', 'trae-copy'), 'trae-copy');
 
-      runCli(['sync', '-y', '-a', 'windsurf', '--copy'], testDir);
+      runCli(['sync', '-y', '-a', 'trae', '--copy'], testDir);
 
-      expect(existsSync(join(testDir, '.windsurf', 'skills', 'windsurf-copy', 'SKILL.md'))).toBe(
-        true
-      );
+      expect(existsSync(join(testDir, '.trae', 'skills', 'trae-copy', 'SKILL.md'))).toBe(true);
     });
 
     it('replaces a copy made by an earlier sync with a link', () => {
@@ -261,7 +317,7 @@ describe('sync command', () => {
       const malformed = sync('--copy', '--no-remote', '--gitignore', '--no-frozen-lockfile');
 
       expect(malformed.exitCode).toBe(1);
-      expect(malformed.stdout).toContain('SKILLS_INVALID_ROOT_PACKAGE_JSON');
+      expect(malformed.stdout).toContain('SKILLS_INVALID_PACKAGE_JSON');
       expect(malformed.stdout).toContain(manifest);
       expect(malformed.stdout).toContain('invalid JSON');
       expect(malformed.stdout).not.toContain('MALFORMED_SECRET_PREFIX');
@@ -283,7 +339,7 @@ describe('sync command', () => {
         const symlinked = sync('--copy', '--no-remote', '--gitignore', '--no-frozen-lockfile');
 
         expect(symlinked.exitCode).toBe(1);
-        expect(symlinked.stdout).toContain('SKILLS_INVALID_ROOT_PACKAGE_JSON');
+        expect(symlinked.stdout).toContain('SKILLS_INVALID_PACKAGE_JSON');
         expect(symlinked.stdout).toContain(manifest);
         expect(symlinked.stdout).toContain('symlink target is outside the project directory');
         expect(symlinked.stdout).not.toContain('SECRET_SYNC_TOKEN');
@@ -297,13 +353,77 @@ describe('sync command', () => {
       }
     });
 
-    it('removes an unmodified copy sync made in skills/<name>', () => {
-      syncThenRemoveDependency('-a', 'openclaw', '--copy');
-      expect(lstatSync(join(testDir, 'skills', 'gone')).isDirectory()).toBe(true);
+    it('keeps synced skills when a dependency or workspace package.json becomes invalid', () => {
+      writeFileSync(
+        join(testDir, 'package.json'),
+        JSON.stringify({
+          name: 'root',
+          workspaces: ['packages/*'],
+          dependencies: { 'dep-a': '*' },
+        })
+      );
+      const depA = createPackage('dep-a');
+      writeSkill(join(depA, 'skills', 'dep-skill'), 'dep-skill');
+
+      const workspace = join(testDir, 'packages', 'app');
+      mkdirSync(workspace, { recursive: true });
+      const wsManifest = join(workspace, 'package.json');
+      const validWsManifest = JSON.stringify({ name: 'app', dependencies: { 'dep-b': '*' } });
+      writeFileSync(wsManifest, validWsManifest);
+      const depB = join(workspace, 'node_modules', 'dep-b');
+      mkdirSync(depB, { recursive: true });
+      writeFileSync(
+        join(depB, 'package.json'),
+        JSON.stringify({ name: 'dep-b', version: '1.0.0' })
+      );
+      writeSkill(join(depB, 'skills', 'ws-skill'), 'ws-skill');
+
+      expect(sync('--recursive', '--copy', '--no-remote').exitCode).toBe(0);
+      expect(readLock().skills['dep-skill'].source).toBe('dep-a');
+      expect(readLock().skills['ws-skill'].source).toBe('dep-b');
+
+      // Broken dependency manifest: warns without leaking content and skips cleanup
+      const depManifest = join(depA, 'package.json');
+      writeFileSync(depManifest, 'MALFORMED_DEP_SECRET={"name":"dep-a"');
+      const depResult = sync('--recursive', '--copy', '--no-remote');
+      expect(depResult.exitCode).toBe(0);
+      expect(depResult.stdout).toContain('SKILLS_INVALID_PACKAGE_JSON');
+      expect(depResult.stdout).toContain(depManifest);
+      expect(depResult.stdout).toContain('invalid JSON');
+      expect(depResult.stdout).not.toContain('MALFORMED_DEP_SECRET');
+      expect(depResult.stderr).not.toContain('MALFORMED_DEP_SECRET');
+      expect(depResult.stdout).not.toMatch(/no longer provided|Would remove/);
+      expect(existsSync(join(testDir, '.claude', 'skills', 'dep-skill', 'SKILL.md'))).toBe(true);
+      expect(readLock().skills['dep-skill'].source).toBe('dep-a');
+
+      // Restore dependency manifest and break workspace manifest: warns and keeps workspace skills
+      writeFileSync(depManifest, JSON.stringify({ name: 'dep-a', version: '1.0.0' }));
+      writeFileSync(wsManifest, '{"name":"app","depend');
+      const wsResult = sync('--recursive', '--copy', '--no-remote');
+      expect(wsResult.exitCode).toBe(0);
+      expect(wsResult.stdout).toContain('SKILLS_INVALID_PACKAGE_JSON');
+      expect(wsResult.stdout).toContain(wsManifest);
+      expect(wsResult.stdout).toContain('invalid JSON');
+      expect(wsResult.stdout).not.toMatch(/no longer provided|Would remove/);
+      expect(existsSync(join(testDir, '.claude', 'skills', 'ws-skill', 'SKILL.md'))).toBe(true);
+      expect(readLock().skills['ws-skill'].source).toBe('dep-b');
+
+      // Once manifests are repaired, cleanup resumes normally
+      writeFileSync(wsManifest, validWsManifest);
+      rmSync(join(depA, 'skills'), { recursive: true });
+      expect(sync('--recursive', '--copy', '--no-remote').exitCode).toBe(0);
+      expect(existsSync(join(testDir, '.claude', 'skills', 'dep-skill'))).toBe(false);
+      expect(readLock().skills['dep-skill']).toBeUndefined();
+      expect(readLock().skills['ws-skill'].source).toBe('dep-b');
+    });
+
+    it('removes an unmodified copy sync made in data/skills/<name>', () => {
+      syncThenRemoveDependency('-a', 'astrbot', '--copy');
+      expect(lstatSync(join(testDir, 'data', 'skills', 'gone')).isDirectory()).toBe(true);
 
       sync();
 
-      expect(existsSync(join(testDir, 'skills', 'gone'))).toBe(false);
+      expect(existsSync(join(testDir, 'data', 'skills', 'gone'))).toBe(false);
     });
 
     it('removes an unmodified copy sync made for Eve in agent/skills/<name>', () => {
@@ -460,6 +580,127 @@ describe('sync command', () => {
       }
     });
 
+    describe('restoring sync ownership', () => {
+      const source = 'https://example.test/owner/example.git';
+
+      function setup(names: string[]) {
+        const repo = createSkillsRepo('repo', names);
+        const run = (cwd: string, ...args: string[]) => {
+          const result = runCli([...args, '-a', 'codex'], cwd, {
+            GIT_CONFIG_COUNT: '1',
+            GIT_CONFIG_KEY_0: `url.${repo}.insteadOf`,
+            GIT_CONFIG_VALUE_0: source,
+          });
+          expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+        };
+
+        function restore(flag: string) {
+          const cwd = flag === '--force' ? testDir : join(testDir, flag);
+          if (cwd !== testDir) {
+            mkdirSync(cwd);
+            for (const file of ['package.json', 'skills-lock.json', 'node_modules']) {
+              const path = join(testDir, file);
+              if (existsSync(path)) cpSync(path, join(cwd, file), { recursive: true });
+            }
+          }
+          const skills = () =>
+            JSON.parse(readFileSync(join(cwd, 'skills-lock.json'), 'utf8')).skills;
+          const hasSkill = (name: string) =>
+            existsSync(join(cwd, '.agents', 'skills', name, 'SKILL.md'));
+          const initial = readLock().skills;
+          expect(skills()).toEqual(initial);
+          for (const name of Object.keys(initial)) expect(hasSkill(name)).toBe(flag === '--force');
+          run(cwd, 'install', flag);
+          for (const name of Object.keys(initial)) expect(hasSkill(name)).toBe(true);
+          expect.soft(skills(), flag).toEqual(initial);
+          return { cwd, skills, hasSkill };
+        }
+        return { run, restore };
+      }
+
+      it('removes a restored root skill when its declaration is withdrawn', () => {
+        const { run, restore } = setup(['demo']);
+        writeFileSync(
+          join(testDir, 'package.json'),
+          JSON.stringify({ name: 'app', skills: [source] })
+        );
+        run(testDir, 'sync', '-y');
+        expect(readLock().skills.demo).toMatchObject({
+          via: '.',
+          commit: expect.stringMatching(/^[a-f0-9]{40}$/),
+          computedHash: expect.any(String),
+        });
+
+        for (const flag of ['--no-frozen-lockfile', '--frozen-lockfile']) {
+          const { cwd, skills, hasSkill } = restore(flag);
+          writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: 'app' }));
+          run(cwd, 'sync', '-y');
+          expect.soft(hasSkill('demo'), flag).toBe(false);
+          expect.soft(skills(), flag).toEqual({});
+        }
+      });
+
+      it('keeps separate owners and manual installs from the same commit', () => {
+        const { run, restore } = setup(['alpha', 'beta', 'manual']);
+        declareDeps(['pack-a', 'pack-b']);
+        for (const [name, skill] of [
+          ['pack-a', 'alpha'],
+          ['pack-b', 'beta'],
+        ] as const) {
+          writeFileSync(
+            join(createPackage(name), 'package.json'),
+            JSON.stringify({ name, skills: [{ source, skills: [skill] }] })
+          );
+        }
+        run(testDir, 'sync', '-y');
+        run(testDir, 'add', source, '--skill', 'manual', '-p', '-y');
+        const { alpha, beta, manual } = readLock().skills;
+        expect(alpha.via).toBe('pack-a');
+        expect(beta.via).toBe('pack-b');
+        expect(manual).not.toHaveProperty('via');
+        expect(alpha.commit).toMatch(/^[a-f0-9]{40}$/);
+        expect(beta.commit).toBe(alpha.commit);
+        expect(manual.commit).toBe(alpha.commit);
+
+        for (const flag of ['--no-frozen-lockfile', '--frozen-lockfile', '--force']) {
+          const { cwd, skills, hasSkill } = restore(flag);
+          writeFileSync(
+            join(cwd, 'node_modules', 'pack-a', 'package.json'),
+            JSON.stringify({ name: 'pack-a' })
+          );
+          run(cwd, 'sync', '-y');
+          expect.soft(hasSkill('alpha'), flag).toBe(false);
+          expect.soft(hasSkill('beta'), flag).toBe(true);
+          expect.soft(hasSkill('manual'), flag).toBe(true);
+          expect.soft(skills(), flag).toEqual({ beta, manual });
+        }
+      });
+    });
+
+    it('restores missing skills without replacing cached siblings', () => {
+      const repo = createSkillsRepo('repo', ['remote-a', 'remote-b']);
+      for (const declaration of [repo, { source: repo, skills: ['remote-a', 'remote-b'] }]) {
+        rmSync(join(testDir, '.agents'), { recursive: true, force: true });
+        rmSync(join(testDir, '.claude'), { recursive: true, force: true });
+        rmSync(join(testDir, 'skills-lock.json'), { force: true });
+
+        declareProject([], [declaration]);
+        expect(sync().exitCode).toBe(0);
+        const lock = readLock();
+        const kept = join(canonical('remote-a'), 'SKILL.md');
+        writeFileSync(kept, skillMd('remote-a', 'local edit'));
+
+        for (const flag of ['--frozen-lockfile', '--no-frozen-lockfile']) {
+          rmSync(canonical('remote-b'), { recursive: true });
+          const result = sync(flag);
+          expect(result.exitCode).toBe(0);
+          expect(existsSync(join(canonical('remote-b'), 'SKILL.md'))).toBe(true);
+          expect(readFileSync(kept, 'utf-8')).toContain('local edit');
+          expect(readLock()).toEqual(lock);
+        }
+      }
+    });
+
     it('removes excluded remote skills without refetching the source', () => {
       const repo = createSkillsRepo('repo', ['remote-a', 'remote-b']);
       declarePack([repo]);
@@ -553,6 +794,20 @@ describe('sync command', () => {
       expect(result.stdout).toContain('installed with `skills add`');
       expect(existsSync(join(canonical('remote-a'), 'mine.md'))).toBe(true);
     });
+
+    it('copies remote skills with --copy and config.mode without recording installMode', () => {
+      const repo = createSkillsRepo('repo', ['remote-a']);
+      declareProject([], [repo]);
+
+      expect(sync('--copy').exitCode).toBe(0);
+      expect(lstatSync(join(testDir, '.claude', 'skills', 'remote-a')).isDirectory()).toBe(true);
+      expect(readLock().skills['remote-a'].installMode).toBeUndefined();
+
+      writeFileSync(join(testDir, 'skills.config.yaml'), 'mode: copy\n');
+      expect(runCli(['sync', '-y', '-a', 'trae'], testDir).exitCode).toBe(0);
+      expect(lstatSync(join(testDir, '.trae', 'skills', 'remote-a')).isDirectory()).toBe(true);
+      expect(readLock().skills['remote-a'].installMode).toBeUndefined();
+    });
   });
 
   describe('--recursive', () => {
@@ -592,17 +847,118 @@ describe('sync command', () => {
       expect(installed('broken')).toBe(false);
     });
 
-    it('reads pnpm workspace packages and their own node_modules', () => {
+    function syncWorkspace() {
+      const manifest = join(testDir, 'packages', 'app', 'package.json');
+      const pkg = join(testDir, 'node_modules', 'demo-pack');
+      const link = join(testDir, '.agents', 'skills', 'demo');
+      const lock = () => readFileSync(join(testDir, 'skills-lock.json'), 'utf-8');
+      writeJson(join(testDir, 'package.json'), { workspaces: ['packages/*'] });
+      writeJson(manifest, { dependencies: { 'demo-pack': '1.0.0' } });
+      createSkillPackage(pkg, 'demo-pack', 'demo');
+      expect(runCli(['sync', '-r', '-y', '-a', 'codex'], testDir).exitCode).toBe(0);
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      return { manifest, pkg, link, lock, original: lock() };
+    }
+
+    it('restores only locked workspace skills during install', () => {
+      const { pkg, link, lock, original } = syncWorkspace();
+      const source = join(pkg, 'skills', 'demo');
+      writeJson(join(testDir, 'packages', 'other', 'package.json'), {
+        dependencies: { 'other-pack': '*' },
+      });
+      const other = join(testDir, 'node_modules', 'other-pack');
+      createSkillPackage(other, 'other-pack', 'extra');
+      writeSkill(join(other, 'skills', 'demo'), 'demo');
+      writeSkill(join(pkg, 'skills', 'new'), 'new');
+
+      expect(runCli(['install'], testDir).exitCode).toBe(0);
+      expect(realpathSync(link)).toBe(realpathSync(source));
+      expect(installed('extra')).toBe(false);
+      expect(installed('new')).toBe(false);
+      expect(lock()).toBe(original);
+
+      rmSync(link);
+      expect(runCli(['install', '--frozen-lockfile'], testDir).exitCode).toBe(0);
+      expect(realpathSync(link)).toBe(realpathSync(source));
+      expect(lock()).toBe(original);
+      expect(readFileSync(join(source, 'SKILL.md'), 'utf-8')).toBe(skillMd('demo'));
+    });
+
+    it('fails frozen restore when the workspace provider is ambiguous or unreadable', () => {
+      const { manifest, link, lock, original } = syncWorkspace();
+      const other = join(testDir, 'packages', 'other');
+      writeJson(join(other, 'package.json'), { dependencies: { 'demo-pack': '1.0.0' } });
+      createSkillPackage(join(other, 'node_modules', 'demo-pack'), 'demo-pack', 'demo');
+      rmSync(link);
+
+      const result = runCli(['install', '--frozen-lockfile'], testDir);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toContain('demo is provided by multiple workspace copies');
+      expect(installed('demo')).toBe(false);
+      expect(lock()).toBe(original);
+
+      rmSync(other, { recursive: true });
+      writeFileSync(manifest, '{');
+      const invalid = runCli(['install', '--frozen-lockfile'], testDir);
+      expect(invalid.exitCode).toBe(1);
+      expect(invalid.stdout).toContain('SKILLS_INVALID_PACKAGE_JSON');
+      expect(installed('demo')).toBe(false);
+      expect(lock()).toBe(original);
+    });
+
+    it('keeps a missing workspace dependency but prunes a withdrawn declaration', () => {
+      const { manifest, pkg, link, lock, original } = syncWorkspace();
+      rmSync(pkg, { recursive: true });
+      const missing = runCli(['install'], testDir);
+      expect(missing.exitCode).toBe(1);
+      expect(missing.stdout).toContain('cannot resolve "npm:demo-pack"');
+      expect(missing.stdout).toContain('retry `skills install`');
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      expect(lock()).toBe(original);
+
+      createSkillPackage(pkg, 'demo-pack', 'demo');
+      writeJson(manifest, {});
+      expect(runCli(['install', '--frozen-lockfile'], testDir).exitCode).toBe(1);
+      expect(lock()).toBe(original);
+      expect(installed('demo')).toBe(true);
+      expect(runCli(['install'], testDir).exitCode).toBe(0);
+      expect(installed('demo')).toBe(false);
+      expect(JSON.parse(lock()).skills).toEqual({});
+    });
+
+    it('reads dependencies only from included pnpm workspace packages', () => {
+      writeJson(join(testDir, 'package.json'), { name: 'root' });
+      writeFileSync(
+        join(testDir, 'pnpm-workspace.yaml'),
+        "packages: ['apps/*', '!apps/old', '!./apps/legacy', '!apps/unused/', '!**/test/**']\n"
+      );
+      const apps = ['web', 'old', 'legacy', 'unused', 'test'];
+      for (const app of apps) {
+        const dir = join(testDir, 'apps', app);
+        const dep = `lib-${app}`;
+        writeJson(join(dir, 'package.json'), { name: app, dependencies: { [dep]: '*' } });
+        createSkillPackage(join(dir, 'node_modules', dep), dep, app);
+      }
+
+      expect(sync('-r').exitCode).toBe(0);
+      expect(apps.filter(installed)).toEqual(['web']);
+    });
+
+    it('syncs and restores a pnpm workspace skill when another app lacks the optional package', () => {
       writeJson(join(testDir, 'package.json'), { name: 'root' });
       writeFileSync(
         join(testDir, 'pnpm-workspace.yaml'),
         "packages:\n  - 'apps/*'\n  - '!apps/legacy'\n"
       );
+      writeJson(join(testDir, 'apps', 'cli', 'package.json'), {
+        optionalDependencies: { 'lib-b': '*' },
+      });
       writeJson(join(testDir, 'apps', 'web', 'package.json'), {
         name: 'web',
         dependencies: { 'lib-b': '*' },
       });
-      createSkillPackage(join(testDir, 'apps', 'web', 'node_modules', 'lib-b'), 'lib-b', 'skill-b');
+      const lib = join(testDir, 'apps', 'web', 'node_modules', 'lib-b');
+      createSkillPackage(lib, 'lib-b', 'skill-b');
       writeJson(join(testDir, 'apps', 'legacy', 'package.json'), {
         name: 'legacy',
         dependencies: { 'lib-c': '*' },
@@ -617,6 +973,12 @@ describe('sync command', () => {
 
       expect(installed('skill-b')).toBe(true);
       expect(installed('skill-c')).toBe(false);
+
+      const link = join(testDir, '.agents', 'skills', 'skill-b');
+      rmSync(link);
+      const restored = runCli(['install', '--frozen-lockfile'], testDir);
+      expect(restored.exitCode, restored.stdout).toBe(0);
+      expect(realpathSync(link)).toBe(realpathSync(join(lib, 'skills', 'skill-b')));
     });
 
     it('installs neither when two workspaces ship different copies of a skill', () => {
@@ -733,7 +1095,7 @@ describe('sync command', () => {
   describe('CLI routing', () => {
     it('advertises sync in banner', () => {
       const result = runCli([]);
-      expect(result.stdout).toContain('npx skills sync');
+      expect(result.stdout).toContain('skills sync');
       expect(result.stdout).not.toContain('experimental_');
     });
   });

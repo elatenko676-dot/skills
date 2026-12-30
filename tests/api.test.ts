@@ -35,7 +35,12 @@ const AGENT_HOME_KEYS = [
   'CODEX_HOME',
   'FLATPAK_XDG_CONFIG_HOME',
   'GROK_HOME',
+  'HERMES_DATA_DIR_SUFFIX',
   'HERMES_HOME',
+  'LOCALAPPDATA',
+  'OPENCLAW_HOME',
+  'OPENCLAW_STATE_DIR',
+  'QWEN_HOME',
   'REASONIX_HOME',
   'SARVAM_HOME',
   'VIBE_HOME',
@@ -106,6 +111,16 @@ async function expectCode(promise: Promise<unknown>, code: DiagnosticCode): Prom
 }
 
 describe('diagnostics', () => {
+  it('explains that a Git repository may be missing or private (#3036)', () => {
+    const error = api.diagnostics.SKILLS_GIT_AUTH_FAILED({
+      url: 'https://github.com/owner/repo.git',
+      sshUrl: 'git@github.com:owner/repo.git',
+      host: 'github.com',
+    });
+    expect(error.message).toContain('Check the repository URL');
+    expect(error.message).toContain('private');
+  });
+
   it('keeps the deprecated isDiagnostic working', () => {
     const error = api.diagnostics.SKILLS_GIT_AUTH_FAILED({ url: 'u', host: 'h' });
     expect(api.isDiagnostic(error, 'SKILLS_GIT_CLONE_TIMEOUT', 'SKILLS_GIT_AUTH_FAILED')).toBe(
@@ -115,18 +130,62 @@ describe('diagnostics', () => {
   });
 });
 
+describe('detectAgents', () => {
+  it('freezes the result and the list of allowed agents', async () => {
+    mkdirSync(join(root, 'home', '.cursor'));
+    const result = await api.detectAgents({ cwd, config: { agents: { include: ['cursor'] } } });
+
+    expect(result.agents.map((agent) => agent.id)).toEqual(['cursor']);
+    expect(Object.isFrozen(result)).toBe(true);
+    expect(Object.isFrozen(result.agents)).toBe(true);
+  });
+});
+
 describe('installSkills', () => {
+  it('honors cancellation in install:start before writing to the project', async () => {
+    const reason = new Error('Install cancelled');
+    const runCancelled = async (abortOn: string, extra?: { exclude?: string[] }) => {
+      const controller = new AbortController();
+      const progress: string[] = [];
+      await expect(
+        api.installSkills(source, {
+          cwd,
+          skills: ['alpha'],
+          agents: ['universal'],
+          signal: controller.signal,
+          ...extra,
+          onProgress({ type }) {
+            progress.push(type);
+            if (type === abortOn) controller.abort(reason);
+          },
+        })
+      ).rejects.toBe(reason);
+      return progress;
+    };
+
+    expect(await runCancelled('install:start')).not.toContain('install:done');
+    expect(existsSync(join(cwd, '.agents'))).toBe(false);
+    expect(existsSync(join(cwd, 'skills-lock.json'))).toBe(false);
+
+    expect(await runCancelled('install:start', { exclude: ['alpha'] })).not.toContain(
+      'install:done'
+    );
+    expect(await runCancelled('resolve:done', { exclude: ['alpha'] })).not.toContain(
+      'install:start'
+    );
+  });
+
   it('copies into a missing agent directory when it is the only target (#2058)', async () => {
-    mkdirSync(join(process.env.HOME!, '.augment'), { recursive: true });
+    mkdirSync(join(process.env.HOME!, '.trae'), { recursive: true });
     const result = await api.installSkills(source, {
       cwd,
       skills: ['alpha'],
-      config: { agents: { include: ['augment'] } },
+      config: { agents: { include: ['trae'] } },
     });
 
     expect(result.skipped).toEqual([]);
-    expect(result.installed.map((t) => [t.agent, t.mode])).toEqual([['augment', 'copy']]);
-    expect(existsSync(join(cwd, '.augment/skills/alpha/SKILL.md'))).toBe(true);
+    expect(result.installed.map((t) => [t.agent, t.mode])).toEqual([['trae', 'copy']]);
+    expect(existsSync(join(cwd, '.trae/skills/alpha/SKILL.md'))).toBe(true);
   });
 
   it('reports agents config does not allow and installs into the rest', async () => {
@@ -452,12 +511,19 @@ describe('listSkills and removeSkills', () => {
   );
 
   it('keeps the agent attribution when multiple agents read one copy', async () => {
-    mkdirSync(join(cwd, '.qoder'));
-    await api.installSkills(source, { cwd, skills: ['alpha'], agents: ['qoder'], mode: 'copy' });
+    mkdirSync(join(cwd, '.trae'));
+    await api.installSkills(source, { cwd, skills: ['alpha'], agents: ['trae'], mode: 'copy' });
     const { skills } = await api.listSkills({ cwd, scope: 'project' });
     const alpha = skills.find(({ name }) => name === 'alpha')!;
-    expect(alpha.agents).toEqual(['qoder']);
-    expect(alpha.targets.map(({ agent }) => agent).sort()).toEqual(['qoder', 'qoder-cn']);
+    expect(alpha.agents).toEqual(['trae']);
+    expect(alpha.targets.map(({ agent }) => agent).sort()).toEqual(['trae', 'trae-cn']);
+
+    mkdirSync(join(process.env.HOME!, '.trae'));
+    mkdirSync(join(process.env.HOME!, '.trae-cn'));
+    const both = await api.listSkills({ cwd, scope: 'project', agents: ['trae', 'trae-cn'] });
+    const shared = both.skills.find(({ name }) => name === 'alpha')!;
+    expect(shared.agents).toEqual(['trae', 'trae-cn']);
+    expect(shared.targets.map(({ agent }) => agent).sort()).toEqual(['trae', 'trae-cn']);
   });
 
   it('reports both targets when the shared skills directory links to a physical agent copy', async () => {
@@ -530,9 +596,9 @@ describe('listSkills and removeSkills', () => {
     expect(warnings).toEqual(['SKILLS_REMOVE_UNTRACKED_SKIPPED']);
   });
 
-  it("keeps a user's skills/<name> folder that is not an installed copy (#1771)", async () => {
+  it("keeps a user's plain agent directory that is not an installed copy (#1771)", async () => {
     await api.installSkills(source, { cwd, skills: ['alpha'], agents: ['claude-code'] });
-    const mine = join(cwd, 'skills/alpha');
+    const mine = join(cwd, 'data/skills/alpha');
     mkdirSync(mine, { recursive: true });
     writeFileSync(join(mine, 'SKILL.md'), '---\nname: alpha\ndescription: mine\n---\n');
     const warnings: string[] = [];
@@ -597,6 +663,75 @@ describe('skill paths and duplicate names', () => {
     await handle.dispose();
   });
 
+  it('keeps a skill whose folder the other scope also locks when cwd is home', async () => {
+    const home = process.env.HOME!;
+    const agents = ['universal'];
+    writeSkill(join(source, 'skills'), 'Code Review');
+    await api.installSkills(source, { cwd: home, agents, skills: ['Code Review'] });
+    await api.installSkills(source, {
+      cwd: home,
+      scope: 'global',
+      agents,
+      skills: ['beta'],
+      rename: { beta: 'code-review' },
+    });
+
+    await expectCode(
+      api.removeSkills(['Code Review'], { cwd: home }),
+      'SKILLS_INSTALL_NAME_COLLISION'
+    );
+    await expectCode(
+      api.removeSkills(['code-review'], { cwd, scope: 'global' }),
+      'SKILLS_INSTALL_NAME_COLLISION'
+    );
+    expect(existsSync(join(home, '.agents/skills/code-review/SKILL.md'))).toBe(true);
+  });
+
+  it('rejects colliding skill names against tracked skills and isolates lockfile: false', async () => {
+    writeSkill(join(source, 'skills'), 'Code Review');
+    const agents = ['universal'];
+    await api.installSkills(source, { cwd, agents, skills: ['Code Review'] });
+    const file = join(cwd, '.agents/skills/code-review/SKILL.md');
+    const lockPath = join(cwd, 'skills-lock.json');
+    const beforeFile = readFileSync(file, 'utf8');
+    const beforeLock = readFileSync(lockPath, 'utf8');
+
+    await expectCode(
+      api.installSkills(source, {
+        cwd,
+        agents,
+        skills: ['beta'],
+        rename: { beta: 'code-review' },
+      }),
+      'SKILLS_INSTALL_NAME_COLLISION'
+    );
+    expect(readFileSync(file, 'utf8')).toBe(beforeFile);
+    expect(readFileSync(lockPath, 'utf8')).toBe(beforeLock);
+
+    writeSkill(join(source, 'skills'), 'code-review');
+    writeFileSync(lockPath, '{not valid json');
+
+    const ok = await api.installSkills(source, {
+      cwd,
+      agents,
+      skills: ['alpha'],
+      lockfile: false,
+    });
+    expect(ok.installed.map((target) => target.skill)).toEqual(['alpha']);
+
+    await expectCode(
+      api.installSkills(source, {
+        cwd,
+        agents,
+        skills: ['Code Review', 'code-review'],
+        lockfile: false,
+      }),
+      'SKILLS_INSTALL_NAME_COLLISION'
+    );
+    expect(readFileSync(file, 'utf8')).toBe(beforeFile);
+    expect(readFileSync(lockPath, 'utf8')).toBe('{not valid json');
+  });
+
   it.each(['string', 'handle'] as const)(
     'rejects a renamed duplicate before writing when given a source %s',
     async (kind) => {
@@ -647,6 +782,87 @@ describe('symlinks', () => {
 });
 
 describe('git sources', { timeout: 30000 }, () => {
+  it('keeps the API silent when a GitHub rate limit forces a clone', async () => {
+    const sourceName = 'https://github.com/vercel-labs/agent-skills';
+    const repo = gitRepo(source);
+    const blob = await import('../src/sources/blob.ts');
+    const git = await import('../src/sources/git.ts');
+    const { cloneRepo } = git;
+    vi.spyOn(blob, 'fetchRepoInfo').mockResolvedValue(null);
+    vi.spyOn(blob, 'tryBlobInstall').mockImplementation(async (_, options) => {
+      options?.onFallback?.({ reason: 'rate-limited' });
+      return null;
+    });
+    vi.spyOn(git, 'cloneRepo').mockImplementation(() => cloneRepo(repo.url));
+    vi.stubEnv('GITHUB_TOKEN', undefined);
+    vi.stubEnv('GH_TOKEN', undefined);
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+
+    try {
+      const handle = await api.resolveSource(sourceName, { cwd });
+      await handle.dispose();
+      expect(handle.source.commit).toBe(repo.sha);
+
+      const onWarning = vi.fn();
+      const result = await api.installSkills(sourceName, {
+        cwd,
+        agents: ['universal'],
+        skills: ['alpha'],
+        onWarning,
+      });
+      expect(result.installed).toMatchObject([{ skill: 'alpha' }]);
+      expect(onWarning).not.toHaveBeenCalled();
+      expect(stdout).not.toHaveBeenCalled();
+      expect(stderr).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('enforces Git verification on direct sources and previously opened handles', async () => {
+    const repo = gitRepo(source);
+    const handle = await api.resolveSource(repo.url, { cwd });
+    try {
+      const options = { cwd, agents: ['universal'], git: { minimumAge: 60 } };
+      await expectCode(api.installSkills(repo.url, options), 'SKILLS_VERIFICATION_UNSUPPORTED');
+      await expectCode(api.installSkills(handle, options), 'SKILLS_VERIFICATION_UNSUPPORTED');
+    } finally {
+      await handle.dispose();
+    }
+  });
+
+  it('defers tempDir cleanup when handle.dispose() is called during an in-flight install', async () => {
+    const repo = gitRepo(source);
+    const handle = await api.resolveSource(repo.url, { cwd });
+    let disposePromise: Promise<void> | undefined;
+    let secondInstallPromise: Promise<unknown> | undefined;
+
+    const result = await api.installSkills(handle, {
+      cwd,
+      agents: ['universal'],
+      skills: ['alpha'],
+      onProgress(event) {
+        if (event.type === 'install:start') {
+          disposePromise = handle.dispose();
+          secondInstallPromise = api
+            .installSkills(handle, { cwd, agents: ['universal'], skills: ['alpha'] })
+            .then(
+              () => undefined,
+              (err) => err
+            );
+        }
+      },
+    });
+
+    await disposePromise;
+    const secondInstallError = await secondInstallPromise;
+    expect(result.failed).toEqual([]);
+    expect(result.installed).toMatchObject([{ skill: 'alpha' }]);
+    expect(api.diagnostics.SKILLS_SOURCE_DISPOSED.is(secondInstallError)).toBe(true);
+  });
+
   it('classifies fetch failures and keeps the original error', async () => {
     const repo = gitRepo(source);
     await expectCode(

@@ -1,8 +1,18 @@
 import { execFileSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { pathToFileURL } from 'url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agents } from '../../agents/definitions.ts';
 import { isInternalSkill, matchSkillExclusions } from '../../skills/discovery.ts';
 import { runCli, stripAnsi } from '../../utils/test-utils.ts';
@@ -63,6 +73,115 @@ describe('add command', () => {
     mkdirSync(projectDir, { recursive: true });
     return { sourceDir, projectDir };
   }
+
+  it('rejects distinct names that share a folder before installing any skill', () => {
+    const { sourceDir, projectDir } = createSkillFixture(['other', 'Code Review', 'code-review']);
+    const result = runCli(['add', sourceDir, '--skill', '*', '-a', 'universal', '-y'], projectDir);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toContain('Code Review');
+    expect(result.stdout).toContain('code-review');
+    expect(existsSync(join(projectDir, '.agents/skills/other'))).toBe(false);
+    expect(existsSync(join(projectDir, '.agents/skills/code-review'))).toBe(false);
+    expect(existsSync(join(projectDir, 'skills-lock.json'))).toBe(false);
+  });
+
+  it('rejects duplicate names before writing only when config sets duplicates: error', () => {
+    const { sourceDir, projectDir } = createSkillFixture(['twin', 'twin', 'solo']);
+    const add = (...args: string[]) =>
+      runCli(['add', sourceDir, '-a', 'universal', '-y', ...args], projectDir);
+    writeFileSync(join(projectDir, 'skills.config.yaml'), 'duplicates: error\n');
+
+    for (const args of [[], ['--skill', 'twin'], ['--skill', 'twin', '--rename', 'other']]) {
+      const rejected = add(...args);
+      expect(rejected.exitCode).toBe(1);
+      expect(rejected.stdout).toContain('twin: skills/candidate-0, skills/candidate-1');
+      expect(readdirSync(projectDir)).toEqual(['skills.config.yaml']);
+    }
+
+    const listed = add('--list');
+    expect(listed.exitCode).toBe(0);
+    expect(listed.stdout).toContain('Found 2 skills');
+
+    expect(add('--skill', 'solo').exitCode).toBe(0);
+    expect(readdirSync(join(projectDir, '.agents/skills'))).toEqual(['solo']);
+
+    expect(add('--no-config').exitCode).toBe(0);
+    expect(existsSync(join(projectDir, '.agents/skills/twin/SKILL.md'))).toBe(true);
+  });
+
+  it('removes the temporary clone when config rejects the install', () => {
+    const { sourceDir, projectDir } = createSkillFixture(['twin', 'twin']);
+    const temp = join(testDir, 'temp');
+    mkdirSync(temp);
+    writeFileSync(join(projectDir, 'skills.config.yaml'), 'duplicates: error\n');
+    const git = (...args: string[]) => execFileSync('git', ['-C', sourceDir, ...args]);
+    git('init', '-q');
+    git('add', '-A');
+    git(
+      ...['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid'],
+      ...['-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture']
+    );
+
+    const result = runCli(
+      ['add', pathToFileURL(sourceDir).href, '-a', 'universal', '-y'],
+      projectDir,
+      { TMPDIR: temp, TEMP: temp, TMP: temp }
+    );
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toContain('SKILLS_DUPLICATE_SKILL_NAME');
+    expect(readdirSync(temp).filter((name) => name.startsWith('skills-'))).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'rejects selected skills containing symlinks before writing when config sets symlinks: reject',
+    () => {
+      const { sourceDir, projectDir } = createSkillFixture(['linked', 'plain']);
+      const linkedDir = join(sourceDir, 'skills', 'candidate-0');
+      mkdirSync(join(linkedDir, 'docs'));
+      symlinkSync('../SKILL.md', join(linkedDir, 'docs', 'inside.md'));
+      symlinkSync(projectDir, join(linkedDir, 'out\nside'));
+      const add = (...args: string[]) =>
+        runCli(['add', sourceDir, '-a', 'universal', '-y', ...args], projectDir);
+      writeFileSync(join(projectDir, 'skills.config.yaml'), 'symlinks: reject\n');
+
+      const rejected = add();
+      expect(rejected.exitCode).toBe(1);
+      expect(rejected.stdout).toContain('linked: docs/inside.md');
+      expect(rejected.stdout).toContain('linked: out side');
+      expect(readdirSync(projectDir)).toEqual(['skills.config.yaml']);
+
+      expect(add('--skill', 'plain').exitCode).toBe(0);
+      expect(readdirSync(join(projectDir, '.agents/skills'))).toEqual(['plain']);
+    }
+  );
+
+  it('keeps the installed skill when a later add targets the same folder', () => {
+    const { sourceDir, projectDir } = createSkillFixture(['Code Review', 'code-review']);
+
+    const add = (name: string) =>
+      runCli(['add', sourceDir, '--skill', name, '-a', 'universal', '-y'], projectDir);
+
+    expect(add('Code Review').exitCode).toBe(0);
+    const file = join(projectDir, '.agents/skills/code-review/SKILL.md');
+    const lock = join(projectDir, 'skills-lock.json');
+    const before = readFileSync(lock, 'utf8');
+    const installed = readFileSync(file, 'utf8');
+
+    expect(add('code-review').exitCode).toBe(1);
+    expect(readFileSync(file, 'utf8')).toBe(installed);
+    expect(readFileSync(lock, 'utf8')).toBe(before);
+
+    writeFileSync(lock, '{not valid json');
+    const batch = runCli(
+      ['add', sourceDir, '--skill', '*', '-a', 'universal', '-y', '--no-lockfile'],
+      projectDir
+    );
+    expect(batch.exitCode).toBe(1);
+    expect(batch.stdout).toContain('SKILLS_INSTALL_NAME_COLLISION');
+    expect(readFileSync(lock, 'utf8')).toBe('{not valid json');
+  });
 
   it('installs and locks only the skills left by a comma-separated exclusion', () => {
     const { sourceDir, projectDir } = createSkillFixture(['alpha', 'skip-one', 'skip-two']);
@@ -422,16 +541,22 @@ Instructions here.
     );
 
     const projectDir = join(testDir, 'project');
-    const category = join(projectDir, '.hermes', 'skills', 'research');
+    const isolatedHome = join(testDir, 'home');
+    const category = join(isolatedHome, '.hermes', 'skills', 'research');
     for (const nested of ['arxiv', 'polymarket']) {
       mkdirSync(join(category, nested), { recursive: true });
       writeFileSync(join(category, nested, 'SKILL.md'), `---\nname: ${nested}\n---\n`);
     }
+    mkdirSync(projectDir, { recursive: true });
 
     const result = runCli(
-      ['add', sourceDir, '-y', '--agent', 'hermes-agent', 'claude-code'],
+      ['add', sourceDir, '-y', '-g', '--agent', 'hermes-agent', 'claude-code'],
       projectDir,
-      noDetectedAgentEnv
+      {
+        ...noDetectedAgentEnv,
+        HOME: isolatedHome,
+        USERPROFILE: isolatedHome,
+      }
     );
 
     expect(result.exitCode).toBe(0);
@@ -439,14 +564,14 @@ Instructions here.
     expect(result.stdout.replace(/[\s│|]+/g, ' ')).toContain(
       'conflicts with category: Hermes Agent (research/ contains arxiv, polymarket)'
     );
-    expect(result.stdout).toMatch(/symlink → Claude Code\s/);
-    expect(result.stdout).not.toMatch(/(symlink|copy) →.*Hermes Agent/);
+    expect(result.stdout).toMatch(/symlink: Claude Code\s/);
+    expect(result.stdout).not.toMatch(/(symlink|copy):.*Hermes Agent/);
     expect(result.stdout).not.toContain('overwrites:');
     expect(result.stdout).not.toContain('Failed to install');
     expect(result.stderr).toContain('Move or rename the category directory');
 
     // The other agent still gets the skill.
-    expect(existsSync(join(projectDir, '.claude', 'skills', 'research', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(isolatedHome, '.claude', 'skills', 'research', 'SKILL.md'))).toBe(true);
     // The category and its nested skills are untouched.
     expect(existsSync(join(category, 'arxiv', 'SKILL.md'))).toBe(true);
     expect(existsSync(join(category, 'polymarket', 'SKILL.md'))).toBe(true);
@@ -454,34 +579,33 @@ Instructions here.
 
   it('reports a skipped project symlink for an automatically selected agent', () => {
     const sourceDir = join(testDir, 'source');
-    const skillDir = join(sourceDir, 'skills', 'augment-skill');
+    const skillDir = join(sourceDir, 'skills', 'trae-skill');
     mkdirSync(skillDir, { recursive: true });
     writeFileSync(
       join(skillDir, 'SKILL.md'),
       `---
-name: augment-skill
-description: An Augment test skill
+name: trae-skill
+description: A Trae test skill
 ---
 
-# Augment Skill
+# Trae Skill
 `
     );
 
     const projectDir = join(testDir, 'project');
     const isolatedHome = join(testDir, 'home');
     mkdirSync(projectDir, { recursive: true });
-    mkdirSync(join(isolatedHome, '.augment'), { recursive: true });
+    mkdirSync(join(isolatedHome, '.trae'), { recursive: true });
 
     const result = runCli(['add', sourceDir, '-y'], projectDir, {
       ...noDetectedAgentEnv,
       HOME: isolatedHome,
       USERPROFILE: isolatedHome,
-      AUGMENT_AGENT: '1',
     });
 
     expect(result.exitCode).toBe(0);
-    expect(existsSync(join(projectDir, '.augment'))).toBe(false);
-    expect(result.stdout).toContain('skipped: Augment (project directory not found)');
+    expect(existsSync(join(projectDir, '.trae'))).toBe(false);
+    expect(result.stdout).toContain('skipped: Trae (project directory not found)');
   });
 
   it('targets only Claude Code when AI_AGENT carries a Claude Code version (#2845)', () => {
@@ -503,7 +627,7 @@ description: A versioned AI_AGENT test skill
     const isolatedHome = join(testDir, 'home');
     mkdirSync(join(projectDir, '.claude'), { recursive: true });
     mkdirSync(join(isolatedHome, '.claude'), { recursive: true });
-    mkdirSync(join(isolatedHome, '.augment'), { recursive: true });
+    mkdirSync(join(isolatedHome, '.trae'), { recursive: true });
 
     const result = runCli(['add', sourceDir, '-y'], projectDir, {
       ...noDetectedAgentEnv,
@@ -514,72 +638,70 @@ description: A versioned AI_AGENT test skill
 
     expect(result.exitCode).toBe(0);
     expect(existsSync(join(projectDir, '.claude/skills/claude-version-skill/SKILL.md'))).toBe(true);
-    expect(result.stdout).not.toContain('Augment');
+    expect(result.stdout).not.toContain('Trae');
   });
 
   it('reports a skipped project copy for an automatically selected agent (#2058)', () => {
     const sourceDir = join(testDir, 'source');
-    const skillDir = join(sourceDir, 'skills', 'augment-copy-skill');
+    const skillDir = join(sourceDir, 'skills', 'trae-copy-skill');
     mkdirSync(skillDir, { recursive: true });
     writeFileSync(
       join(skillDir, 'SKILL.md'),
       `---
-name: augment-copy-skill
-description: An Augment copy test skill
+name: trae-copy-skill
+description: A Trae copy test skill
 ---
 
-# Augment Copy Skill
+# Trae Copy Skill
 `
     );
 
     const projectDir = join(testDir, 'project');
     const isolatedHome = join(testDir, 'home');
     mkdirSync(projectDir, { recursive: true });
-    mkdirSync(join(isolatedHome, '.augment'), { recursive: true });
+    mkdirSync(join(isolatedHome, '.trae'), { recursive: true });
 
     const result = runCli(['add', sourceDir, '-y', '--copy'], projectDir, {
       ...noDetectedAgentEnv,
       HOME: isolatedHome,
       USERPROFILE: isolatedHome,
-      AUGMENT_AGENT: '1',
     });
 
     expect(result.exitCode).toBe(0);
-    expect(existsSync(join(projectDir, '.augment'))).toBe(false);
-    expect(existsSync(join(projectDir, '.agents/skills/augment-copy-skill/SKILL.md'))).toBe(true);
-    expect(result.stdout).toContain('skipped: Augment (project directory not found)');
+    expect(existsSync(join(projectDir, '.trae'))).toBe(false);
+    expect(existsSync(join(projectDir, '.agents/skills/trae-copy-skill/SKILL.md'))).toBe(true);
+    expect(result.stdout).toContain('skipped: Trae (project directory not found)');
   });
 
   it('reports the written path for a copy install with a skipped agent in JSON', () => {
     const sourceDir = join(testDir, 'source');
-    const skillDir = join(sourceDir, 'skills', 'augment-copy-json-skill');
+    const skillDir = join(sourceDir, 'skills', 'trae-copy-json-skill');
     mkdirSync(skillDir, { recursive: true });
     writeFileSync(
       join(skillDir, 'SKILL.md'),
       `---
-name: augment-copy-json-skill
-description: An Augment copy JSON test skill
+name: trae-copy-json-skill
+description: A Trae copy JSON test skill
 ---
 
-# Augment Copy JSON Skill
+# Trae Copy JSON Skill
 `
     );
 
     const projectDir = join(testDir, 'project');
     const isolatedHome = join(testDir, 'home');
     mkdirSync(projectDir, { recursive: true });
-    mkdirSync(join(isolatedHome, '.augment'), { recursive: true });
+    mkdirSync(join(isolatedHome, '.trae'), { recursive: true });
 
     const result = runCli(['add', sourceDir, '-y', '--copy', '--json'], projectDir, {
       ...noDetectedAgentEnv,
       HOME: isolatedHome,
       USERPROFILE: isolatedHome,
-      AUGMENT_AGENT: '1',
     });
 
     expect(result.exitCode).toBe(0);
     const [entry] = JSON.parse(result.stdout);
-    expect(entry.path).not.toContain('.augment');
+    expect(entry.path).not.toContain('.trae');
     expect(existsSync(entry.path)).toBe(true);
   });
 
@@ -608,9 +730,7 @@ description: An Augment copy JSON test skill
       expect(result.exitCode).toBe(0);
       expect(result.stdout).not.toMatch(/^\s*[◇o]\s+\d+ agents\s*$/m);
       if (names) {
-        expect(result.stdout).toContain(
-          `Detected 2 of ${Object.keys(agents).length} supported agents: ${names}`
-        );
+        expect(result.stdout).toContain(`Detected 2 agents: ${names}`);
       } else {
         expect(result.stdout).not.toContain('supported agents');
         expect(result.stdout).not.toContain('Loading agents');
@@ -670,7 +790,7 @@ description: Mixed copied destination regression test
     mkdirSync(projectDir, { recursive: true });
 
     const result = runCli(
-      ['add', sourceDir, '-y', '--copy', '--agent', 'codex', 'cursor', 'openclaw'],
+      ['add', sourceDir, '-y', '--copy', '--agent', 'codex', 'cursor', 'claude-code'],
       projectDir
     );
 
@@ -1408,5 +1528,154 @@ describe('add command --gitignore', () => {
     const addRes = runCli(['add', invSource, '--skill', 'beta', '-y'], invProject);
     expect(addRes.exitCode).toBe(0);
     expect(existsSync(join(invProject, '.agents', 'skills', 'beta', 'SKILL.md'))).toBe(true);
+  });
+});
+
+describe('runAdd missing-ref hints', () => {
+  const missingRefDetail = 'fatal: Remote branch readme not found in upstream origin';
+
+  async function setupRunAdd(detail: string) {
+    vi.resetModules();
+    const logMessage = vi.fn();
+    const noop = () => {};
+
+    vi.doMock('@clack/prompts', () => ({
+      intro: noop,
+      outro: noop,
+      note: noop,
+      confirm: vi.fn().mockResolvedValue(true),
+      cancel: noop,
+      log: {
+        info: noop,
+        message: logMessage,
+        warn: noop,
+        error: noop,
+        step: noop,
+        success: noop,
+      },
+      spinner: () => ({ start: noop, stop: noop, message: noop }),
+    }));
+
+    vi.doMock('../../agents/detect.ts', () => ({
+      detectAgent: vi.fn().mockResolvedValue({ isAgent: false, agent: { name: 'none' } }),
+      getAgentType: vi.fn(),
+    }));
+
+    vi.doMock('../../sources/blob.ts', async (importActual) => ({
+      ...(await importActual<typeof import('../../sources/blob.ts')>()),
+      fetchRepoInfo: vi.fn().mockResolvedValue(null),
+    }));
+
+    const { diagnostics } = await import('../../diagnostics.ts');
+    const cloneError = diagnostics.SKILLS_GIT_CLONE_FAILED({
+      url: 'https://github.com/acme/skills.git',
+      detail,
+    });
+
+    vi.doMock('../../sources/git.ts', async (importActual) => ({
+      ...(await importActual<typeof import('../../sources/git.ts')>()),
+      cloneRepo: vi.fn().mockRejectedValue(cloneError),
+      cleanupTempDir: vi.fn().mockResolvedValue(undefined),
+    }));
+
+    vi.spyOn(process, 'exit').mockImplementation(() => {
+      throw new Error('process.exit called');
+    });
+
+    const { runAdd } = await import('./add.ts');
+    return { runAdd, logMessage };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.doUnmock('@clack/prompts');
+    vi.doUnmock('../../agents/detect.ts');
+    vi.doUnmock('../../sources/blob.ts');
+    vi.doUnmock('../../sources/git.ts');
+    vi.resetModules();
+  });
+
+  it('explains missing fragment refs for GitHub root URLs in text and JSON output', async () => {
+    const { runAdd, logMessage } = await setupRunAdd(missingRefDetail);
+
+    await expect(
+      runAdd(['https://github.com/acme/skills?tab=readme-ov-file#agent-skills'], {
+        list: true,
+        fullDepth: true,
+      })
+    ).rejects.toThrow('process.exit called');
+    expect(logMessage.mock.calls.flat().join(' ')).toContain(
+      'URL fragment was treated as a Git ref'
+    );
+
+    const jsonOutput = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(
+      runAdd(['https://github.com/acme/skills#readme'], {
+        json: true,
+        yes: true,
+        fullDepth: true,
+      })
+    ).rejects.toThrow('process.exit called');
+    const result = JSON.parse(String(jsonOutput.mock.calls.at(-1)?.[0]));
+    expect(result[0].error).toContain('Remote branch readme not found');
+    expect(result[0].error).toContain('URL fragment was treated as a Git ref');
+  });
+
+  it('omits the fragment hint for .git URLs, non-root paths, and other clone errors', async () => {
+    const cases: Array<[string, string]> = [
+      ['https://github.com/acme/skills.git#readme', missingRefDetail],
+      ['https://github.com/acme/skills/tree/main/skills#readme', missingRefDetail],
+      ['https://github.com/acme/skills#readme', 'fatal: unable to access: network error'],
+    ];
+
+    for (const [source, detail] of cases) {
+      const { runAdd, logMessage } = await setupRunAdd(detail);
+      await expect(runAdd([source], { list: true, fullDepth: true })).rejects.toThrow(
+        'process.exit called'
+      );
+      expect(logMessage.mock.calls.flat().join(' '), source).not.toContain(
+        'URL fragment was treated as a Git ref'
+      );
+    }
+  });
+
+  it('explains how to write a branch with slashes in tree URLs in text and JSON output', async () => {
+    const source = 'https://github.com/acme/skills/tree/feature/foo/skills/x';
+    const { runAdd, logMessage } = await setupRunAdd(missingRefDetail);
+
+    await expect(runAdd([source], { list: true, fullDepth: true })).rejects.toThrow(
+      'process.exit called'
+    );
+    expect(logMessage.mock.calls.flat().join(' ')).toContain('/tree/feature%2Flogin');
+
+    const jsonOutput = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(runAdd([source], { json: true, yes: true, fullDepth: true })).rejects.toThrow(
+      'process.exit called'
+    );
+    const result = JSON.parse(String(jsonOutput.mock.calls.at(-1)?.[0]));
+    expect(result[0].error).toContain('Remote branch readme not found');
+    expect(result[0].error).toContain('/tree/feature%2Flogin');
+  });
+
+  it('omits the tree URL hint for encoded refs, refs without a path, and other clone errors', async () => {
+    const cases: Array<[string, string]> = [
+      ['https://github.com/acme/skills/tree/feature%2Ffoo/skills', missingRefDetail],
+      ['https://github.com/acme/skills/tree/feature', missingRefDetail],
+      ['https://github.com/acme/skills/tree/feature/foo', 'fatal: Authentication failed'],
+      ['https://github.com/acme/skills/tree/feature/foo', 'remote: Repository not found.'],
+      ['https://github.com/acme/skills/tree/feature/foo', 'fatal: unable to access: network error'],
+    ];
+
+    for (const [source, detail] of cases) {
+      const { runAdd, logMessage } = await setupRunAdd(detail);
+      await expect(runAdd([source], { list: true, fullDepth: true })).rejects.toThrow(
+        'process.exit called'
+      );
+      expect(logMessage.mock.calls.flat().join(' '), `${source} ${detail}`).not.toContain(
+        '%2Flogin'
+      );
+    }
   });
 });

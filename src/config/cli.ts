@@ -1,4 +1,5 @@
 import type { SkillsConfig } from '../api/types.ts';
+import { setCommitPolicy } from '../security/commit-policy.ts';
 import { setAuditPolicy } from '../security/audit-policy.ts';
 import { setSubmodulesPolicy } from '../sources/git.ts';
 import { parseWellKnownMaxIndexBytes, setWellKnownMaxIndexBytes } from '../sources/wellknown.ts';
@@ -6,12 +7,7 @@ import { setTelemetryEnabled } from '../utils/telemetry.ts';
 import { loadConfigLayers, type LoadedConfigInternal } from './loader.ts';
 import { normalizeAuditFields } from './schema.ts';
 
-/**
- * Load YAML config layers for a CLI invocation unless `--no-config` is present.
- * Applies `telemetry`, `audit`, `git.submodules`, and `wellKnown.maxIndexSize`
- * defaults to the process singletons so every command respects them
- * consistently; explicit CLI flags override afterward.
- */
+/** Load CLI YAML config (unless `--no-config`) and apply process-level defaults before CLI flag overrides. */
 export async function loadCliConfig(
   args: readonly string[],
   options: {
@@ -52,13 +48,14 @@ export function applyRuntimeConfig(
   } else if (auditFields.enabled !== undefined || auditFields.exclude !== undefined) {
     setAuditPolicy({ enabled: auditFields.enabled ?? true, exclude: auditFields.exclude });
   } else if (config.telemetry === false || overrides.noTelemetry) {
-    // Decouple config telemetry opt-out from security audits.
+    // Keep security audits enabled when config disables telemetry.
     setAuditPolicy({ enabled: true });
   } else {
     setAuditPolicy(undefined);
   }
 
   setSubmodulesPolicy(config.git?.submodules);
+  setCommitPolicy(config.git);
 
   const maxIndexBytes = parseWellKnownMaxIndexBytes(config.wellKnown?.maxIndexSize);
   setWellKnownMaxIndexBytes(maxIndexBytes ?? undefined);

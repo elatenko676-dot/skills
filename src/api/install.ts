@@ -1,29 +1,29 @@
-import { lstat, readdir } from 'fs/promises';
-import { join, posix } from 'path';
 import type { Diagnostic } from 'nostics';
 import { agents as agentConfigs, supportsGlobalInstall } from '../agents/definitions.ts';
 import { sanitizeName } from '../agents/installer.ts';
 import {
+  checkInstallNames,
   collectInstalled,
   installToTargets,
+  lockedSkillNames,
   recordGlobalLock,
   recordGlobalWellKnownLock,
   recordProjectLock,
   renameSkill,
   trackSourceInstall,
   validateRename,
-  type FetchedSource,
 } from '../commands/add/pipeline.ts';
+import { rejectSkillSymlinks } from '../commands/add/strict-install.ts';
 import { defaultInstallMode, nonInteractiveTargetAgents } from '../commands/add/targets.ts';
 import { diagnostics, withWarnings, type DiagnosticCode } from '../diagnostics.ts';
-import { readLocalLock } from '../lock/local.ts';
 import { filterSkills, getSkillDisplayName, matchSkillExclusions } from '../skills/discovery.ts';
 import { withGitHubRepoInfoCache } from '../sources/parser.ts';
 import type { AgentType, Skill } from '../types.ts';
 import { addPathsToGitignore, collectInstalledPathsForGitignore } from '../utils/gitignore.ts';
 import { flushTelemetry, setVersion } from '../utils/telemetry.ts';
 import { assertKnownAgents, isAgentAllowed, resolveConfig } from './config.ts';
-import { getFetchedSource, openSource } from './resolve.ts';
+import { checkCommitPolicy, commitPolicy } from '../security/commit-policy.ts';
+import { acquireFetchedSource, GIT_SOURCE_TYPES, openSource } from './resolve.ts';
 import type {
   InstallFailure,
   InstalledSkillTarget,
@@ -95,9 +95,9 @@ export async function installSkills(
   return withWarnings(options.onWarning, () => withGitHubRepoInfoCache(run));
 
   async function run(): Promise<InstallResult> {
-    if (config.scope === 'project' && config.lockfile) {
-      await readLocalLock(config.cwd);
-    }
+    const isGlobal = config.scope === 'global';
+    const locked = config.lockfile ? await lockedSkillNames(isGlobal, config.cwd) : [];
+
     options.signal?.throwIfAborted();
 
     const ownsSourceHandle = typeof source === 'string';
@@ -105,8 +105,20 @@ export async function installSkills(
       ? await openSource(source, config, requestedSkills ?? [], options)
       : source;
 
+    let releaseFetched: (() => Promise<void>) | undefined;
     try {
-      const fetched = getFetchedSource(handle);
+      const acquired = acquireFetchedSource(handle);
+      releaseFetched = acquired.release;
+      const { fetched } = acquired;
+      // A pre-resolved handle may have been opened with a weaker policy.
+      const policy =
+        !ownsSourceHandle && GIT_SOURCE_TYPES.has(fetched.parsed.type) && commitPolicy(config.git);
+      if (policy) {
+        const resolved = fetched.resolved!;
+        if (!resolved.tempDir || resolved.blobResult)
+          throw diagnostics.SKILLS_COMMIT_METADATA_UNAVAILABLE();
+        await checkCommitPolicy(resolved.tempDir, fetched.parsed.url, policy);
+      }
       const availableSkills = fetched.resolved!.skills;
       const requestedNames =
         requestedSkills ?? (fetched.parsed.skillFilter ? [fetched.parsed.skillFilter] : undefined);
@@ -178,7 +190,9 @@ export async function installSkills(
       }
 
       if (skills.length === 0) {
+        options.signal?.throwIfAborted();
         options.onProgress?.({ type: 'install:start', skills: 0, agents: 0 });
+        options.signal?.throwIfAborted();
         options.onProgress?.({ type: 'install:done', installed: 0, failed: 0 });
         return Object.freeze({
           source: handle.source,
@@ -203,20 +217,13 @@ export async function installSkills(
       }
 
       if (config.symlinks === 'reject') {
-        const foundLinks: string[] = [];
-        for (const skill of skills) {
-          for (const linkPath of await findSymlinksInSkill(fetched, skill)) {
-            foundLinks.push(`${getSkillDisplayName(skill)}: ${linkPath}`);
-          }
-        }
-        if (foundLinks.length > 0) {
-          throw diagnostics.SKILLS_SKILL_CONTAINS_SYMLINKS({ links: foundLinks });
-        }
+        await rejectSkillSymlinks(fetched.resolved!, skills);
       }
+
+      checkInstallNames(skills.map(getSkillDisplayName), locked);
 
       const namedAgents = (options.agents ?? config.agents.default) as
         readonly AgentType[] | undefined;
-      const isGlobal = config.scope === 'global';
       const targetCandidates = namedAgents
         ? [...new Set(namedAgents)]
         : await nonInteractiveTargetAgents(config.cwd, { preferProjectExclusive: !isGlobal });
@@ -259,6 +266,7 @@ export async function installSkills(
         skills: skills.length,
         agents: targets.length,
       });
+      options.signal?.throwIfAborted();
 
       const installResults = await installToTargets(fetched.resolved!, skills, {
         global: isGlobal,
@@ -328,7 +336,7 @@ export async function installSkills(
               ...modeOption,
             });
           } else if (installedSkills.some((skill) => 'wellKnown' in skill)) {
-            await recordGlobalWellKnownLock(fetched.parsed.url, installed);
+            await recordGlobalWellKnownLock(fetched.parsed.url, installed, modeOption);
           } else {
             await recordGlobalLock(fetched, installedSkills, {
               ...modeOption,
@@ -371,33 +379,8 @@ export async function installSkills(
 
       return result;
     } finally {
+      await releaseFetched?.();
       if (ownsSourceHandle) await handle.dispose();
     }
   }
-}
-
-async function findSymlinksInSkill(fetched: FetchedSource, skill: Skill): Promise<string[]> {
-  if ('repoPath' in skill && typeof skill.repoPath === 'string') {
-    const dir = posix.dirname(skill.repoPath);
-    const prefix = dir === '.' ? '' : `${dir}/`;
-    return (fetched.resolved?.blobResult?.tree.tree ?? [])
-      .filter((entry) => entry.mode === '120000' && entry.path.startsWith(prefix))
-      .map((entry) => entry.path.slice(prefix.length));
-  }
-  if (!skill.path) return [];
-  if ((await lstat(skill.path)).isSymbolicLink()) return ['.'];
-
-  const links: string[] = [];
-  const walk = async (dir: string, relPrefix: string): Promise<void> => {
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
-      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      if (entry.isSymbolicLink()) {
-        links.push(relPath);
-      } else if (entry.isDirectory() && entry.name !== '.git') {
-        await walk(join(dir, entry.name), relPath);
-      }
-    }
-  };
-  await walk(skill.path, '');
-  return links;
 }

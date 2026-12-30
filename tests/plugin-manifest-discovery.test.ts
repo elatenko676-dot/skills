@@ -77,6 +77,29 @@ description: Found via convention
     expect(names).toEqual(['conventional-skill', 'explicit-skill']);
   });
 
+  it('should resolve a bare plugin name under pluginRoot', async () => {
+    mkdirSync(join(testDir, '.claude-plugin'), { recursive: true });
+    writeFileSync(
+      join(testDir, '.claude-plugin/marketplace.json'),
+      JSON.stringify({
+        metadata: { pluginRoot: './plugins' },
+        plugins: [{ name: 'my-plugin', source: 'my-plugin', skills: ['./skills/review'] }],
+      })
+    );
+
+    // A standard skill prevents recursive fallback from masking a skipped plugin.
+    for (const dir of ['skills/base', 'plugins/my-plugin/skills/review']) {
+      mkdirSync(join(testDir, dir), { recursive: true });
+      writeFileSync(
+        join(testDir, dir, 'SKILL.md'),
+        `---\nname: ${dir.split('/').pop()}\ndescription: Test\n---\n`
+      );
+    }
+
+    const skills = await discoverSkills(testDir);
+    expect(skills.find((skill) => skill.name === 'review')?.pluginNames).toEqual(['my-plugin']);
+  });
+
   it('should reject paths without ./ prefix (per Claude Code convention)', async () => {
     mkdirSync(join(testDir, '.claude-plugin'), { recursive: true });
 
@@ -232,6 +255,31 @@ description: Standard location
     expect(names).toEqual(['skill-1', 'skill-2', 'standard-skill']);
   });
 
+  it('should discover and group a skill declared as a single path string', async () => {
+    mkdirSync(join(testDir, '.claude-plugin'), { recursive: true });
+    writeFileSync(
+      join(testDir, '.claude-plugin/plugin.json'),
+      JSON.stringify({ name: 'string-plugin', skills: './custom-skills/declared-skill' })
+    );
+
+    mkdirSync(join(testDir, 'custom-skills/declared-skill'), { recursive: true });
+    writeFileSync(
+      join(testDir, 'custom-skills/declared-skill/SKILL.md'),
+      '---\nname: declared-skill\ndescription: Declared as a string\n---\n'
+    );
+    // Conventional skill prevents recursive fallback from masking manifest discovery
+    mkdirSync(join(testDir, 'skills/standard'), { recursive: true });
+    writeFileSync(
+      join(testDir, 'skills/standard/SKILL.md'),
+      '---\nname: standard-skill\ndescription: Standard location\n---\n'
+    );
+
+    const skills = await discoverSkills(testDir);
+    const byName = new Map(skills.map((s) => [s.name, s.pluginNames]));
+    expect([...byName.keys()].sort()).toEqual(['declared-skill', 'standard-skill']);
+    expect(byName.get('declared-skill')).toEqual(['string-plugin']);
+  });
+
   it('should not discover undeclared siblings when manifest declares a direct skill path', async () => {
     mkdirSync(join(testDir, '.claude-plugin'), { recursive: true });
     writeFileSync(
@@ -286,13 +334,111 @@ description: Standard location
     const groupings = await getPluginGroupings(testDir);
     const elapsedMs = performance.now() - start;
 
-    const pluginName = groupings.get(resolve(testDir, 'skills/x'));
-    const longPluginName = groupings.get(resolve(testDir, 'skills/z'));
-    expect(pluginName).not.toContain('\x1b');
-    expect(pluginName).toBe('evilplugin');
+    const pluginNames = groupings.get(resolve(testDir, 'skills/x'));
+    const longPluginNames = groupings.get(resolve(testDir, 'skills/z'));
+    expect(pluginNames?.[0]).not.toContain('\x1b');
+    expect(pluginNames).toEqual(['evilplugin']);
     expect(groupings.has(resolve(testDir, 'skills/y'))).toBe(false);
-    expect(longPluginName).not.toContain('\x1b');
-    expect(longPluginName).toBe('long--plugin');
+    expect(longPluginNames?.[0]).not.toContain('\x1b');
+    expect(longPluginNames).toEqual(['long--plugin']);
     expect(elapsedMs).toBeLessThan(500);
+  });
+
+  it('preserves all plugin groups for a skill listed under multiple plugins and merges same-name duplicates', async () => {
+    mkdirSync(join(testDir, '.claude-plugin'), { recursive: true });
+    mkdirSync(join(testDir, 'skills/xlsx'), { recursive: true });
+    mkdirSync(join(testDir, 'skills/docx'), { recursive: true });
+    mkdirSync(join(testDir, 'plugins/nested/skills/deep'), { recursive: true });
+    writeFileSync(
+      join(testDir, 'skills/xlsx/SKILL.md'),
+      '---\nname: xlsx\ndescription: Spreadsheet skill\n---\n'
+    );
+    writeFileSync(
+      join(testDir, 'skills/docx/SKILL.md'),
+      '---\nname: docx\ndescription: Document skill\n---\n'
+    );
+    writeFileSync(
+      join(testDir, 'plugins/nested/skills/deep/SKILL.md'),
+      '---\nname: xlsx\ndescription: Duplicate xlsx in another plugin\n---\n'
+    );
+    writeFileSync(
+      join(testDir, '.claude-plugin/marketplace.json'),
+      JSON.stringify({
+        plugins: [
+          {
+            name: 'document-skills',
+            source: './',
+            skills: ['./skills/xlsx', './skills/docx', './skills/xlsx'],
+          },
+          {
+            name: 'office-tools',
+            source: './',
+            skills: ['./skills/xlsx'],
+          },
+          {
+            name: 'nested-plugin',
+            source: './plugins/nested',
+            skills: ['./skills/deep'],
+          },
+        ],
+      })
+    );
+
+    const groupings = await getPluginGroupings(testDir);
+    expect(groupings.get(resolve(testDir, 'skills/xlsx'))).toEqual([
+      'document-skills',
+      'office-tools',
+    ]);
+    expect(groupings.get(resolve(testDir, 'skills/docx'))).toEqual(['document-skills']);
+    expect(groupings.get(resolve(testDir, 'plugins/nested/skills/deep'))).toEqual([
+      'nested-plugin',
+    ]);
+
+    const skills = await discoverSkills(testDir);
+    const byName = new Map(skills.map((skill) => [skill.name, skill.pluginNames]));
+    expect(byName.get('docx')).toEqual(['document-skills']);
+    expect(byName.get('xlsx')).toEqual(['document-skills', 'office-tools', 'nested-plugin']);
+  });
+
+  it('deduplicates many distinct plugin names in linear time while preserving order across same-name merges', async () => {
+    const countPerDir = 10_000;
+    mkdirSync(join(testDir, '.claude-plugin'), { recursive: true });
+    mkdirSync(join(testDir, 'skills/shared-a'), { recursive: true });
+    mkdirSync(join(testDir, 'skills/shared-b'), { recursive: true });
+    writeFileSync(
+      join(testDir, 'skills/shared-a/SKILL.md'),
+      '---\nname: shared-skill\ndescription: First shared dir\n---\n'
+    );
+    writeFileSync(
+      join(testDir, 'skills/shared-b/SKILL.md'),
+      '---\nname: shared-skill\ndescription: Second shared dir\n---\n'
+    );
+
+    const plugins: Array<{ name: string; source: string; skills: string[] }> = [];
+    for (let i = 0; i < countPerDir; i++) {
+      plugins.push({ name: `plugin-a-${i}`, source: './', skills: ['./skills/shared-a'] });
+    }
+    // Duplicate of first plugin on shared-a must not move or duplicate it.
+    plugins.push({ name: 'plugin-a-0', source: './', skills: ['./skills/shared-a'] });
+    // Overlap with shared-a plus distinct plugins on shared-b to exercise cross-dir merging.
+    plugins.push({ name: 'plugin-a-0', source: './', skills: ['./skills/shared-b'] });
+    for (let i = 0; i < countPerDir; i++) {
+      plugins.push({ name: `plugin-b-${i}`, source: './', skills: ['./skills/shared-b'] });
+    }
+
+    writeFileSync(join(testDir, '.claude-plugin/marketplace.json'), JSON.stringify({ plugins }));
+
+    const start = performance.now();
+    const skills = await discoverSkills(testDir);
+    const elapsedMs = performance.now() - start;
+
+    expect(skills).toHaveLength(1);
+    const merged = skills[0]?.pluginNames;
+    expect(merged).toHaveLength(countPerDir * 2);
+    expect(merged?.[0]).toBe('plugin-a-0');
+    expect(merged?.[countPerDir - 1]).toBe(`plugin-a-${countPerDir - 1}`);
+    expect(merged?.[countPerDir]).toBe('plugin-b-0');
+    expect(merged?.[countPerDir * 2 - 1]).toBe(`plugin-b-${countPerDir - 1}`);
+    expect(elapsedMs).toBeLessThan(3000);
   });
 });

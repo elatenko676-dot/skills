@@ -17,7 +17,9 @@ import { stripTerminalEscapes } from '../skills/sanitize.ts';
 import { discoverConfigFile, getGlobalConfigPath, getLocalConfigPath } from './paths.ts';
 import {
   DEFAULT_CONFIG_VALUES,
+  GIT_SUBKEYS,
   normalizeAuditFields,
+  requiresVerifiedCommit,
   validateRawConfig,
   type ConfigLayer,
 } from './schema.ts';
@@ -48,11 +50,7 @@ export interface ParsedConfigFile {
   warnings: Diagnostic<unknown>[];
 }
 
-/**
- * Read, parse, and validate one YAML config file.
- * Throws `SKILLS_CONFIG_PARSE_ERROR` on syntax errors, non-mapping roots,
- * oversized files, YAML alias bombs, or local symlinks escaping `cwd`.
- */
+/** Read and validate one YAML config file (guards size, alias bombs, and escaping local symlinks). */
 export async function readConfigFile(
   filePath: string,
   layer: ConfigLayer,
@@ -78,16 +76,17 @@ export async function readConfigFile(
   }
 
   const content = await readFile(filePath, 'utf-8');
-  const { parseDocument } = await import('yaml');
-  const doc = parseDocument(content, { prettyErrors: false });
+  const { LineCounter, parseDocument } = await import('yaml');
+  const lineCounter = new LineCounter();
+  const doc = parseDocument(content, { prettyErrors: false, lineCounter });
 
   if (doc.errors.length > 0) {
     const first = doc.errors[0]!;
-    const pos = first.linePos?.[0];
+    const { line, col } = lineCounter.linePos(first.pos[0]);
     throw diagnostics.SKILLS_CONFIG_PARSE_ERROR({
       path: filePath,
-      line: pos?.line,
-      col: pos?.col,
+      line,
+      col,
       detail: stripTerminalEscapes(first.message).replace(/\s+/g, ' ').trim(),
     });
   }
@@ -115,9 +114,7 @@ function freezeAudit(audit: boolean | AuditConfig): boolean | AuditConfig {
 }
 
 function freezeGit(git: GitConfig): GitConfig {
-  return Object.freeze({
-    ...(git.submodules !== undefined && { submodules: git.submodules }),
-  });
+  return Object.freeze({ ...git });
 }
 
 function freezeAgents(agents: AgentsConfig): AgentsConfig {
@@ -178,18 +175,15 @@ function mergeLayerInto(
       origins['audit.exclude'] = source;
       origins.audit = source;
     }
-    // Preserve boolean shorthand when only `enabled` is set and no `exclude` exists
     target.audit =
       merged.exclude === undefined && merged.enabled !== undefined ? merged.enabled : merged;
   }
 
   if (incoming.git !== undefined) {
-    const merged: GitConfig = { ...(target.git ?? {}) };
-    if (incoming.git.submodules !== undefined) {
-      merged.submodules = incoming.git.submodules;
-      origins['git.submodules'] = source;
+    target.git = { ...target.git, ...incoming.git };
+    for (const key of GIT_SUBKEYS) {
+      if (incoming.git[key] !== undefined) origins[`git.${key}`] = source;
     }
-    target.git = merged;
   }
 
   if (incoming.agents !== undefined) {
@@ -241,9 +235,8 @@ function applyCuratedEnvOverrides(
 }
 
 export interface InternalLoadConfigOptions extends LoadConfigOptions {
-  /** Skip all YAML config files while retaining curated environment overrides. */
   disableFiles?: boolean;
-  /** Process environment override (primarily for tests). @default process.env */
+  /** @default process.env */
   processEnv?: NodeJS.ProcessEnv;
 }
 
@@ -251,11 +244,7 @@ export interface LoadedConfigInternal extends LoadConfigResult {
   readonly warnings: readonly Diagnostic<unknown>[];
 }
 
-/**
- * Load, validate, and merge config layers (`global` -> `local` -> curated `env`).
- * Reports non-fatal diagnostics via `warn()` (which routes to `onWarning` inside
- * `withWarnings()` or prints in the CLI) and also returns them in `warnings`.
- */
+/** Load and merge `global` -> `local` -> env config layers, emitting non-fatal diagnostics via `warn()`. */
 export async function loadConfigLayers(
   options: InternalLoadConfigOptions = {}
 ): Promise<LoadedConfigInternal> {
@@ -285,6 +274,8 @@ export async function loadConfigLayers(
     duplicates: 'default',
     symlinks: 'default',
     'git.submodules': 'default',
+    'git.minimumAge': 'default',
+    'git.verifiedOnly': 'default',
     'agents.include': 'default',
     'agents.exclude': 'default',
     'agents.default': 'default',
@@ -359,7 +350,6 @@ export async function loadConfigLayers(
   });
 }
 
-/** Return effective value for a dot-path key with built-in defaults applied. */
 export function getEffectiveConfigValue(config: SkillsConfig, key: string): unknown {
   switch (key) {
     case 'scope':
@@ -395,6 +385,10 @@ export function getEffectiveConfigValue(config: SkillsConfig, key: string): unkn
       return config.duplicates ?? DEFAULT_CONFIG_VALUES.duplicates;
     case 'symlinks':
       return config.symlinks ?? DEFAULT_CONFIG_VALUES.symlinks;
+    case 'git.minimumAge':
+      return config.git?.minimumAge ?? 0;
+    case 'git.verifiedOnly':
+      return requiresVerifiedCommit(config.git);
     case 'git.submodules':
       return config.git?.submodules ?? DEFAULT_CONFIG_VALUES.git.submodules;
     case 'agents.include':
@@ -410,7 +404,6 @@ export function getEffectiveConfigValue(config: SkillsConfig, key: string): unkn
   }
 }
 
-/** Return raw (unset -> undefined) value for a dot-path key within a single layer. */
 export function getRawConfigValue(config: SkillsConfig, key: string): unknown {
   switch (key) {
     case 'scope':
@@ -439,6 +432,10 @@ export function getRawConfigValue(config: SkillsConfig, key: string): unknown {
       return config.duplicates;
     case 'symlinks':
       return config.symlinks;
+    case 'git.minimumAge':
+      return config.git?.minimumAge;
+    case 'git.verifiedOnly':
+      return config.git?.verifiedOnly;
     case 'git.submodules':
       return config.git?.submodules;
     case 'agents.include':

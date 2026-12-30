@@ -24,6 +24,7 @@ import {
   installSkillForAgent,
   installWellKnownSkillForAgent,
 } from '../src/agents/installer.ts';
+import { applyResultsGitignore } from '../src/commands/add/output.ts';
 import { collectInstalled, installToTargets } from '../src/commands/add/pipeline.ts';
 import type { WellKnownSkill } from '../src/sources/wellknown.ts';
 import { createTestHomeEnvironment } from '../src/utils/test-utils.ts';
@@ -43,7 +44,7 @@ describe('installer symlink regression', () => {
     await mkdir(projectDir, { recursive: true });
 
     const skillName = 'source-overlap-skill';
-    const skillDir = join(projectDir, 'skills', skillName);
+    const skillDir = join(projectDir, '.claude', 'skills', skillName);
     await mkdir(skillDir, { recursive: true });
     await writeFile(
       join(skillDir, 'SKILL.md'),
@@ -55,7 +56,7 @@ describe('installer symlink regression', () => {
     try {
       const result = await installSkillForAgent(
         { name: skillName, description: 'test', path: skillDir },
-        'openclaw',
+        'claude-code',
         { cwd: projectDir, mode: 'symlink', global: false }
       );
 
@@ -69,6 +70,34 @@ describe('installer symlink regression', () => {
         `name: ${skillName}`
       );
       await expect(readFile(join(skillDir, 'extra.txt'), 'utf-8')).resolves.toBe('preserve me\n');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('fails when the source directory contains the install directory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'add-skill-'));
+    const name = 'root-skill';
+    await writeFile(join(root, 'SKILL.md'), `---\nname: ${name}\ndescription: test\n---\n`);
+
+    try {
+      for (const mode of ['symlink', 'copy'] as const) {
+        for (const agent of ['claude-code', 'codex'] as const) {
+          const result = await installSkillForAgent(
+            { name, description: 'test', path: root },
+            agent,
+            {
+              cwd: root,
+              mode,
+              createMissingAgentRoot: true,
+            }
+          );
+
+          expect(result.success).toBe(false);
+          expect(result.error).toContain('contains the install directory');
+        }
+      }
+      expect(await readdir(root)).toEqual(['SKILL.md']);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -295,14 +324,14 @@ describe('installer symlink regression', () => {
         files: new Map([['SKILL.md', content]]),
       } as unknown as WellKnownSkill;
 
-      const single = await installWellKnownSkillForAgent(wellKnown, 'kiro-cli', {
+      const single = await installWellKnownSkillForAgent(wellKnown, 'trae', {
         cwd: projectDir,
         mode: 'copy',
         global: false,
       });
       expect(single.success).toBe(true);
       expect(single.skipped).toBe(true);
-      await expect(access(join(projectDir, '.kiro'))).rejects.toThrow();
+      await expect(access(join(projectDir, '.trae'))).rejects.toThrow();
 
       const skill = {
         name: wellKnown.installName,
@@ -317,7 +346,7 @@ describe('installer symlink regression', () => {
         {
           global: false,
           cwd: projectDir,
-          targets: [{ agent: 'kiro-cli' }, { agent: 'amp' }],
+          targets: [{ agent: 'trae' }, { agent: 'amp' }],
           mode: 'copy',
         }
       );
@@ -482,6 +511,98 @@ describe('installer symlink regression', () => {
       expect(messages).toContainEqual(expect.stringMatching(/directory cycle/));
     } finally {
       warn.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('skips own-canonical Eve symlink installs in non-Eve projects without creating agent/skills', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'add-skill-eve-skip-'));
+    const emptyProject = join(root, 'empty-project');
+    const genericAgentProject = join(root, 'generic-agent-project');
+    const explicitProject = join(root, 'explicit-project');
+    await Promise.all([
+      mkdir(emptyProject, { recursive: true }),
+      mkdir(join(genericAgentProject, 'agent'), { recursive: true }),
+      mkdir(explicitProject, { recursive: true }),
+    ]);
+
+    const alphaDir = join(root, 'src', 'alpha');
+    const betaDir = join(root, 'src', 'beta');
+    for (const [dir, name] of [
+      [alphaDir, 'alpha'],
+      [betaDir, 'beta'],
+    ] as const) {
+      await mkdir(dir, { recursive: true });
+      await writeFile(
+        join(dir, 'SKILL.md'),
+        `---\nname: ${name}\ndescription: test\nargument-hint: <arg>\n---\n`,
+        'utf-8'
+      );
+    }
+
+    const alpha = { name: 'alpha', description: 'test', path: alphaDir };
+    const beta = { name: 'beta', description: 'test', path: betaDir };
+
+    try {
+      // Non-explicit multi-skill symlink install (mirrors `skills add <pkg> --all` / `--agent '*'`)
+      const results = await installToTargets(
+        { skills: [alpha, beta], tempDir: null, blobResult: null },
+        [alpha, beta],
+        {
+          global: false,
+          cwd: emptyProject,
+          targets: [{ agent: 'universal' }, { agent: 'claude-code' }, { agent: 'eve' }],
+          mode: 'symlink',
+          createMissingAgentRoot: () => false,
+        }
+      );
+
+      const eveResults = results.filter((r) => r.agentType === 'eve');
+      expect(eveResults).toHaveLength(2);
+      for (const r of eveResults) {
+        expect(r.success).toBe(true);
+        expect(r.skipped).toBe(true);
+        expect(r.skipReason).toBe('missing-agent-project-directory');
+        expect(r.canonicalPath).toBeUndefined();
+      }
+      expect(existsSync(join(emptyProject, 'agent'))).toBe(false);
+      expect(existsSync(join(emptyProject, '.agents', 'skills', 'alpha', 'SKILL.md'))).toBe(true);
+      expect(existsSync(join(emptyProject, '.agents', 'skills', 'beta', 'SKILL.md'))).toBe(true);
+      expect((await lstat(join(emptyProject, '.claude', 'skills', 'alpha'))).isSymbolicLink()).toBe(
+        true
+      );
+
+      await applyResultsGitignore(
+        emptyProject,
+        results.filter((r) => r.success)
+      );
+      const gitignore = await readFile(join(emptyProject, '.gitignore'), 'utf-8');
+      expect(gitignore).not.toContain('agent/skills');
+
+      // Bare `agent/` without an `eve` dependency in package.json is not an Eve project
+      const genericResult = await installSkillForAgent(alpha, 'eve', {
+        cwd: genericAgentProject,
+        mode: 'symlink',
+        global: false,
+      });
+      expect(genericResult.success).toBe(true);
+      expect(genericResult.skipped).toBe(true);
+      expect(genericResult.skipReason).toBe('missing-agent-project-directory');
+      expect(genericResult.canonicalPath).toBeUndefined();
+      expect(existsSync(join(genericAgentProject, 'agent', 'skills'))).toBe(false);
+
+      // Explicit Eve target (`-a eve`, where createMissingAgentRoot is true) still installs
+      const explicitResult = await installSkillForAgent(alpha, 'eve', {
+        cwd: explicitProject,
+        mode: 'symlink',
+        global: false,
+        createMissingAgentRoot: true,
+      });
+      expect(explicitResult.success).toBe(true);
+      expect(explicitResult.skipped).toBeUndefined();
+      expect(explicitResult.canonicalPath).toBe(join(explicitProject, 'agent', 'skills', 'alpha'));
+      expect(existsSync(join(explicitProject, 'agent', 'skills', 'alpha', 'SKILL.md'))).toBe(true);
+    } finally {
       await rm(root, { recursive: true, force: true });
     }
   });

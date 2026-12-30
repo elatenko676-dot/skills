@@ -1,6 +1,7 @@
 import type { Diagnostic } from 'nostics';
 import { p } from '../../ui/prompts.ts';
 import { pc } from '../../ui/color.ts';
+import { formatList } from '../../ui/format.ts';
 import { searchMultiselect } from '../../ui/search-multiselect.ts';
 import { diagnostics, formatError } from '../../diagnostics.ts';
 import { getAgentBaseDir, type InstallMode } from '../../agents/installer.ts';
@@ -8,6 +9,7 @@ import {
   DEFAULT_SELECTED_AGENTS,
   agents,
   detectInstalledAgents,
+  getAgentIds,
   getSubagentAgents,
   getUniversalAgents,
   getVisibleUniversalAgents,
@@ -16,20 +18,20 @@ import {
   supportsGlobalInstall,
 } from '../../agents/definitions.ts';
 import { detectAgent, getAgentType } from '../../agents/detect.ts';
-import { getLastSelectedAgents, saveSelectedAgents } from '../../lock/global.ts';
+import {
+  getLastSelectedAgents,
+  getLastSelectedScope,
+  saveSelectedAgents,
+  saveSelectedScope,
+} from '../../lock/global.ts';
 import { stripTerminalEscapes } from '../../skills/sanitize.ts';
 import { isAgentAllowed } from '../../api/config.ts';
 import type { AgentsConfig } from '../../api/types.ts';
 import type { AgentType, Spinner } from '../../types.ts';
 
-// Helper to check if a value is a cancel symbol (works with both clack and our custom prompts)
 export const isCancelled = (value: unknown): value is symbol => typeof value === 'symbol';
 
-/**
- * A concrete install destination. For subagent-capable agents, `subagent`
- * optionally targets a subagent's project-scoped skills directory; when
- * omitted the skill installs to the root agent's directory.
- */
+/** Concrete install destination (`subagent` omitted = root agent). */
 export interface InstallTarget {
   agent: AgentType;
   subagent?: string;
@@ -53,13 +55,13 @@ type CancelHandler = () => Promise<void>;
 const AGENT_SELECT_MESSAGE = 'Which agents do you want to install to?';
 
 const SCOPE_OPTIONS: Array<[boolean, string, string]> = [
-  [false, 'Project', 'Install in current directory (committed with your project)'],
-  [true, 'Global', 'Install in home directory (available across all projects)'],
+  [false, 'Project', 'Current directory · committed with your project'],
+  [true, 'Global', 'Home directory · available across all projects'],
 ];
 
 const INSTALL_MODE_OPTIONS: Array<[InstallMode, string, string]> = [
-  ['symlink', 'Symlink (Recommended)', 'Single source of truth, easy updates'],
-  ['copy', 'Copy to all agents', 'Independent copies for each agent'],
+  ['symlink', 'Symlink (Recommended)', 'Single source of truth in .agents/skills, easy updates'],
+  ['copy', 'Copy to all agents', 'Independent copies in each agent directory'],
 ];
 
 const agentDisplayName = (agent: AgentType): string => agents[agent].displayName;
@@ -114,20 +116,14 @@ async function selectAgentsWithHistory(
   return selected as AgentType[] | symbol;
 }
 
-/** Human-readable label for an install target, e.g. "Eve (research)". */
 export const targetDisplayName = ({ agent, subagent }: InstallTarget): string =>
   subagent
     ? `${agentDisplayName(agent)} (${stripTerminalEscapes(subagent)})`
     : agentDisplayName(agent);
 
-/** Stable key used to deduplicate / index per-target state. */
 export const targetKey = ({ agent, subagent }: InstallTarget): string =>
   subagent ? `${agent}:${subagent}` : agent;
 
-/**
- * Expand the selected agents into concrete install targets, fanning
- * subagent-capable agents out across the chosen subagents (root and/or named).
- */
 export function buildInstallTargets(
   agentList: AgentType[],
   subagents: Array<string | undefined>
@@ -137,25 +133,13 @@ export function buildInstallTargets(
   );
 }
 
-/**
- * Ensures universal agents are always included in the target agents list.
- * Used when -y flag is passed or when auto-selecting agents.
- *
- * Agents that use .agents/skills in a project but read only their own global
- * directory (e.g. Antigravity) are not added: a global install would write into
- * their directory for users who never asked for them, and a project install
- * already covers them through the shared .agents/skills directory.
- */
+/** Add universal agents sharing canonical global dir; omit agents with own global dir (e.g. Antigravity). */
 export function ensureUniversalAgents(agentList: AgentType[]): AgentType[] {
   const canonicalUniversalAgents = getUniversalAgents().filter(readsCanonicalGlobally);
   return [...new Set([...agentList, ...canonicalUniversalAgents])];
 }
 
-/**
- * Symlink from a canonical copy only when targets span several skills
- * directories; a single directory, or targets that each own their canonical
- * directory, gets a plain copy.
- */
+/** Symlink only when targets span multiple distinct dirs; otherwise copy. */
 export function defaultInstallMode(targets: InstallTarget[], global: boolean): InstallMode {
   const baseDirs = new Set(
     targets.map((target) => getAgentBaseDir(target.agent, global, undefined, target.subagent))
@@ -165,38 +149,34 @@ export function defaultInstallMode(targets: InstallTarget[], global: boolean): I
     : 'symlink';
 }
 
-/**
- * Automatic candidates: the host agent plus universal agents, otherwise a
- * detected project-exclusive agent alone when preferred, every agent when none
- * is detected, or detected agents plus universal. Callers handle scope-specific
- * filtering and notices.
- */
+/** Auto-select agents: host+universal, project-exclusive, detected+universal, or all when none detected. */
 export async function nonInteractiveTargetAgents(
   cwd = process.cwd(),
-  { preferProjectExclusive = true } = {}
+  {
+    preferProjectExclusive = true,
+    isAllowed = () => true,
+  }: {
+    preferProjectExclusive?: boolean;
+    isAllowed?: (agent: AgentType) => boolean;
+  } = {}
 ): Promise<AgentType[]> {
   const detectedHost = await detectAgent();
   const hostAgent = detectedHost.isAgent ? getAgentType(detectedHost.agent.name) : null;
-  if (hostAgent) return ensureUniversalAgents([hostAgent]);
+  if (hostAgent) {
+    const targets = ensureUniversalAgents([hostAgent]).filter(isAllowed);
+    if (targets.length > 0) return targets;
+  }
 
   const installed = await detectInstalledAgents(cwd);
   if (preferProjectExclusive) {
-    const exclusive = installed.find((agent) => agents[agent].projectExclusive !== undefined);
+    const exclusive = installed.find((agent) => agents[agent].projectExclusive && isAllowed(agent));
     if (exclusive) return [exclusive];
   }
-  return installed.length > 0
-    ? ensureUniversalAgents(installed)
-    : (Object.keys(agents) as AgentType[]);
+  const detected = installed.length > 0 ? ensureUniversalAgents(installed).filter(isAllowed) : [];
+  return detected.length > 0 ? detected : getAgentIds().filter(isAllowed);
 }
 
-/**
- * Exit after an installation prompt was cancelled before anything was installed.
- *
- * Without a TTY the prompt cannot collect input at all: stdin EOF cancels it
- * immediately. Exiting 0 there reports success to scripts and CI even though
- * nothing was installed, so exit non-zero and point at the non-interactive
- * flags instead. A deliberate interactive cancel still exits 0.
- */
+/** Exit 0 on interactive cancel; exit 1 in non-TTY where stdin EOF cancelled the prompt. */
 export function exitInstallationCancelled(): never {
   p.cancel('Installation cancelled');
   if (!process.stdin.isTTY) {
@@ -206,10 +186,6 @@ export function exitInstallationCancelled(): never {
   process.exit(0);
 }
 
-/**
- * Prompts the user to select agents using interactive search.
- * Pre-selects the last used agents if available and saves the selection for future use.
- */
 export function promptForAgents(
   message: string,
   items: AgentChoice[]
@@ -219,12 +195,7 @@ export function promptForAgents(
   return selectAgentsWithHistory(message, items, defaultAgents, { required: true });
 }
 
-/**
- * Agents picked automatically (detected, the agent we run inside, or every agent
- * with --yes) that have no global skills directory are skipped with one notice
- * on a global install, instead of failing once per skill. Explicit choices keep
- * that error, and so does a selection where no agent supports global installs.
- */
+/** Skip auto-selected project-only agents on global install (keep errors for explicit choices). */
 export function skipAgentsWithoutGlobalDir(
   agentList: AgentType[],
   options: { global: boolean; explicitlySelected?: ReadonlySet<AgentType> }
@@ -234,7 +205,7 @@ export function skipAgentsWithoutGlobalDir(
     hasGlobalSkillsDir(agent) || options.explicitlySelected?.has(agent);
   const skipped = agentList.filter((agent) => !shouldKeep(agent));
   if (skipped.length === 0 || !agentList.some(hasGlobalSkillsDir)) return agentList;
-  p.log.info(`Skipping ${skipped.map(agentDisplayName).join(', ')}: no global skills directory`);
+  p.log.info(`Skipping ${formatList(skipped.map(agentDisplayName))}: no global skills directory`);
   return agentList.filter(shouldKeep);
 }
 
@@ -253,11 +224,6 @@ export function validateRequestedAgents(
     : null;
 }
 
-/**
- * Choose which subagent destinations (root = `undefined` and/or named subagents)
- * to install into for a subagent-capable agent. Global installs never prompt for
- * project-scoped subagents.
- */
 async function selectSubagentTargets(
   agent: AgentType,
   {
@@ -273,7 +239,6 @@ async function selectSubagentTargets(
   }
 ): Promise<Array<string | undefined>> {
   if (subagent?.length) {
-    // Non-interactive: 'root' or '.' selects the root agent.
     return [...new Set(subagent.map((s) => (s === 'root' || s === '.' ? undefined : s)))];
   }
   const config = agents[agent];
@@ -297,7 +262,6 @@ async function selectSubagentTargets(
   return selected.map((s) => (s === '' ? undefined : s));
 }
 
-/** Resolve the install scope, filter automatic targets, and expand subagents. */
 export async function finalizeTargetAgents(
   chosen: TargetAgentSelection,
   options: {
@@ -332,9 +296,17 @@ export async function finalizeTargetAgents(
   if (chosen.automatic === 'all') {
     p.log.info(`Installing to all ${targetAgents.length} agents`);
   } else if (chosen.automatic === 'detected') {
-    p.log.info(
-      `Installing to: ${targetAgents.map((agent) => pc.cyan(agentDisplayName(agent))).join(', ')}`
+    const visibleUniversal = new Set(getVisibleUniversalAgents());
+    const prioritized = [...targetAgents].sort((a, b) => {
+      const rank = (agent: AgentType) =>
+        !isUniversalAgent(agent) ? 0 : visibleUniversal.has(agent) ? 1 : 2;
+      return rank(a) - rank(b);
+    });
+    const display = formatList(
+      prioritized.map((agent) => pc.cyan(agentDisplayName(agent))),
+      5
     );
+    p.log.info(`Installing to: ${display}`);
   }
   const subagentOwner = targetAgents.find((agent) => agents[agent].subagents !== undefined);
   const subagentTargets = subagentOwner
@@ -352,25 +324,34 @@ type SelectPromptOptions<T> = Parameters<typeof p.select<T>>[0]['options'];
 async function selectPromptOption<T>(
   message: string,
   choices: Array<[T, string, string]>,
-  onCancel?: CancelHandler
+  onCancel?: CancelHandler,
+  initialValue?: T
 ): Promise<T> {
   const options = choices.map(([value, label, hint]) => ({
     value,
     label,
     hint,
   })) as SelectPromptOptions<T>;
-  const selected = await p.select<T>({ message, options });
+  const selected = await p.select<T>({
+    message,
+    options,
+    ...(initialValue !== undefined && { initialValue }),
+  });
   return p.isCancel(selected) ? cancelWith(onCancel) : selected;
 }
 
-/**
- * Asks whether to install globally (true) or into the project (false).
- * Runs onCancel before exiting when the user cancels.
- */
-export const promptForInstallScope = (onCancel?: CancelHandler): Promise<boolean> =>
-  selectPromptOption('Installation scope', SCOPE_OPTIONS, onCancel);
+export async function promptForInstallScope(onCancel?: CancelHandler): Promise<boolean> {
+  const remembered = await ignoreFailure(getLastSelectedScope);
+  const scope = await selectPromptOption(
+    'Installation scope',
+    SCOPE_OPTIONS,
+    onCancel,
+    remembered === undefined ? undefined : remembered === 'global'
+  );
+  await ignoreFailure(() => saveSelectedScope(scope ? 'global' : 'project'));
+  return scope;
+}
 
-/** Asks whether to symlink or copy. Runs onCancel before exiting when the user cancels. */
 export const promptForInstallMode = (onCancel?: CancelHandler): Promise<InstallMode> =>
   selectPromptOption('Installation method', INSTALL_MODE_OPTIONS, onCancel);
 
@@ -391,14 +372,12 @@ export async function resolveInstallMode(
       : configuredMode;
   const inferredMode = defaultInstallMode(targets, global);
 
-  // Only prompt for install mode when neither CLI nor config already decided it.
   let mode: InstallMode = explicitMode ?? inferredMode;
   if (explicitMode === undefined && !options.yes && mode === 'symlink') {
     mode = await promptForInstallMode(onCancel);
   }
 
-  // Recorded only when explicitly chosen or overriding symlink default: otherwise
-  // `update` derives the same mode from its targets.
+  // Lock copy mode only when chosen or overriding symlink default.
   const shouldLockCopyMode =
     mode === 'copy' && (explicitMode === 'copy' || inferredMode === 'symlink');
   return { mode, lockedMode: shouldLockCopyMode ? { installMode: 'copy' as const } : {} };
@@ -407,11 +386,12 @@ export async function resolveInstallMode(
 export async function confirmProceed(
   yes?: boolean,
   onCancel?: CancelHandler,
-  initialValue?: boolean
+  initialValue?: boolean,
+  message = 'Proceed with installation?'
 ): Promise<void> {
   if (yes) return;
   const confirmed = await p.confirm({
-    message: 'Proceed with installation?',
+    message,
     ...(initialValue !== undefined && { initialValue }),
   });
   if (p.isCancel(confirmed) || !confirmed) await cancelWith(onCancel);
@@ -443,13 +423,7 @@ export function promptWithUniversalLocked(
   });
 }
 
-/**
- * Interactive agent selection using fuzzy search.
- * Shows universal agents as locked (always selected), and other agents as selectable.
- * In global mode, universal agents that do not read ~/.agents/skills (e.g. Antigravity)
- * need their own global directory, so they are offered as selectable agents instead.
- * On first run (no prior history), pre-selects detected selectable agents.
- */
+/** Interactive agent picker: locks canonical universal agents; offers non-canonical global agents as selectable. */
 export function selectAgentsInteractive(options: {
   global?: boolean;
   installedAgents?: AgentType[];
@@ -462,9 +436,13 @@ export function selectAgentsInteractive(options: {
     options.global ? readsCanonicalGlobally(agent) : isUniversalAgent(agent);
   const isLocked = (agent: AgentType) => isAvailable(agent) && isCoveredByCanonical(agent);
 
-  const otherAgents = (Object.keys(agents) as AgentType[]).filter(
-    (agent) => !agents[agent].projectExclusive && isAvailable(agent) && !isCoveredByCanonical(agent)
-  );
+  const installedSet = new Set(options.installedAgents ?? []);
+  const otherAgents = (Object.keys(agents) as AgentType[])
+    .filter(
+      (agent) =>
+        !agents[agent].projectExclusive && isAvailable(agent) && !isCoveredByCanonical(agent)
+    )
+    .sort((a, b) => Number(installedSet.has(b)) - Number(installedSet.has(a)));
   const universalAgents = getUniversalAgents().filter(isLocked);
   const visibleUniversalAgents = getVisibleUniversalAgents().filter(isLocked);
 
@@ -480,10 +458,9 @@ export function selectAgentsInteractive(options: {
 export async function detectAgentsWithSpinner(spinner: Spinner): Promise<AgentType[]> {
   spinner.start('Loading agents…');
   const installed = await detectInstalledAgents();
-  const totalAgents = Object.keys(agents).length;
   if (installed.length > 1) {
     spinner.stop(
-      `Detected ${installed.length} of ${totalAgents} supported agents: ${installed.map(agentDisplayName).join(', ')}`
+      `Detected ${installed.length} agents: ${formatList(installed.map(agentDisplayName))}`
     );
   } else {
     spinner.clear();
@@ -491,11 +468,6 @@ export async function detectAgentsWithSpinner(spinner: Spinner): Promise<AgentTy
   return installed;
 }
 
-/**
- * Decide which agents to install to: `--agent`, else the detected agents, else
- * a prompt. `scope` is set when the user had to pick it before picking agents,
- * and `explicit` is true when the user chose the agents in a prompt.
- */
 export async function chooseTargetAgents(
   options: {
     agent?: string[];
@@ -505,9 +477,7 @@ export async function chooseTargetAgents(
   },
   spinner: Spinner,
   hooks: {
-    /** Runs before exiting when the user cancels a prompt. */
     onCancel?: CancelHandler;
-    /** Offer a detected project-exclusive agent as the only target. */
     projectExclusive?: {
       interactive: boolean;
       formatPromptMessage: (agent: AgentType) => string;
@@ -534,7 +504,6 @@ export async function chooseTargetAgents(
   });
 
   const promptInteractive = async (installedAgents: AgentType[]): Promise<TargetAgentSelection> => {
-    // Ask the scope first: a global prompt offers agents with their own global dir.
     scope ??= await promptForInstallScope(onCancel);
     const selected = await selectAgentsInteractive({
       global: scope,
@@ -544,14 +513,11 @@ export async function chooseTargetAgents(
     return isCancelled(selected) ? cancelWith(onCancel) : makeSelection(selected, true);
   };
 
-  // --agent '*' selects all allowed agents
   if (options.agent?.includes('*')) return makeSelection(allAllowedAgents, false, 'all');
-  // Named --agent values were already validated at the start of runAdd.
   if (options.agent?.length) return makeSelection(options.agent as AgentType[], false);
 
   const installed = filterAllowed(await detectAgentsWithSpinner(spinner));
 
-  // Project-exclusive agents have no global preference, so a global install never prefers them.
   const exclusiveAgent =
     projectExclusive && !options.global
       ? installed.find((agent) => agents[agent].projectExclusive !== undefined)
@@ -584,7 +550,6 @@ export async function chooseTargetAgents(
     return isCancelled(selected) ? cancelWith(onCancel) : makeSelection(selected, true);
   }
 
-  // Auto-select detected agents + ensure universal agents are included
   if (installed.length === 1 || options.yes) {
     return makeSelection(filterAllowed(ensureUniversalAgents(installed)), false, 'detected');
   }

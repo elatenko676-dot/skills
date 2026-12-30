@@ -127,6 +127,27 @@ describe('skills config CLI & integration', () => {
     );
   });
 
+  it.each(['local', 'global'])('initializes an existing %s .yml only with --force', (scope) => {
+    const dir = scope === 'global' ? join(homeDir, '.config', 'skills') : projectDir;
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, scope === 'global' ? 'config.yml' : 'skills.config.yml');
+    const original = 'mode: copy\n';
+    writeFileSync(path, original);
+
+    const yaml = path.replace(/yml$/, 'yaml');
+    const init = ['config', 'init', ...(scope === 'global' ? ['-g'] : [])];
+    const result = cli(init);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('SKILLS_CONFIG_FILE_EXISTS');
+    expect(readFileSync(path, 'utf8')).toBe(original);
+    expect(existsSync(yaml)).toBe(false);
+    expect(cli([...init, '--force']).exitCode).toBe(0);
+    const template = readFileSync(path, 'utf8');
+    expect(template).toContain('yaml-language-server');
+    expect(template).not.toContain('config.yaml');
+    expect(existsSync(yaml)).toBe(false);
+  });
+
   it('fails `skills config validate` on warnings (unknown keys or global-only keys in local)', () => {
     writeFileSync(
       join(projectDir, 'skills.config.yaml'),
@@ -163,6 +184,33 @@ describe('skills config CLI & integration', () => {
     });
     expect(installed.exitCode).toBe(0);
     expect(existsSync(join(projectDir, '.agents', 'skills', 'demo-skill', 'SKILL.md'))).toBe(true);
+  });
+
+  it('runs `config edit` with a quoted $EDITOR path and arguments without evaluating the target path', () => {
+    const editorDir = join(root, 'my editor');
+    const specialProjectDir = join(root, 'my $(echo pwned) project');
+    mkdirSync(editorDir, { recursive: true });
+    mkdirSync(specialProjectDir, { recursive: true });
+    const script = join(editorDir, 'edit.mjs');
+    writeFileSync(
+      script,
+      `import { writeFileSync } from 'fs';
+const [flag, file] = process.argv.slice(2);
+writeFileSync(file, flag === '--wait' ? 'mode: copy\\n' : 'mode: symlink\\n');
+`
+    );
+
+    const edited = runCli(['config', 'edit'], specialProjectDir, {
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      XDG_CONFIG_HOME: join(homeDir, '.config'),
+      VISUAL: '',
+      EDITOR: `"${process.execPath}" "${script}" --wait`,
+    });
+    expect(edited.exitCode).toBe(0);
+    expect(readFileSync(join(specialProjectDir, 'skills.config.yaml'), 'utf-8')).toBe(
+      'mode: copy\n'
+    );
   });
 
   it('applies global scope: global to `skills add` and `skills list`, overridden by -p', () => {

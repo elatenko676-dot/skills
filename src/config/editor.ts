@@ -2,9 +2,10 @@ import { randomBytes } from 'crypto';
 import { existsSync } from 'fs';
 import { mkdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { dirname, join, relative, resolve, sep } from 'path';
-import { isMap, parseDocument, type Document } from 'yaml';
+import { isMap, isScalar, LineCounter, parseDocument, type Document } from 'yaml';
 import { agents as agentConfigs } from '../agents/definitions.ts';
 import { diagnostics } from '../diagnostics.ts';
+import { withFileLock } from '../lock/file.ts';
 import { splitExcludePatterns } from '../skills/discovery.ts';
 import { stripTerminalEscapes } from '../skills/sanitize.ts';
 import { WELLKNOWN_MAX_INDEX_EXPECTED, parseWellKnownMaxIndexBytes } from '../sources/wellknown.ts';
@@ -45,7 +46,6 @@ function parseListInput(rawValues: readonly string[]): string[] {
   return [...new Set(items)];
 }
 
-/** Parse and validate CLI value arguments for `skills config set <key> <value...>`. */
 export function parseConfigSetValue(key: ConfigKeyPath, rawValues: readonly string[]): unknown {
   if (rawValues.length === 0) {
     throw diagnostics.SKILLS_OPTION_REQUIRES_VALUE({ option: key, value: 'a value' });
@@ -121,6 +121,17 @@ export function parseConfigSetValue(key: ConfigKeyPath, rawValues: readonly stri
       }
       return value;
     }
+    case 'git.minimumAge': {
+      const raw = single().trim();
+      if (!/^[0-9]+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+        throw diagnostics.SKILLS_INVALID_OPTION_VALUE({
+          option: key,
+          expected: 'a non-negative integer in minutes',
+        });
+      }
+      return Number(raw);
+    }
+    case 'git.verifiedOnly':
     case 'telemetry':
     case 'lockfile':
     case 'fullDepth':
@@ -197,13 +208,17 @@ async function resolveSafeWriteTarget(
   return target;
 }
 
-async function atomicWriteFile(
+async function withConfigLock<T>(
   filePath: string,
-  content: string,
-  scope: 'local' | 'global'
-): Promise<void> {
+  scope: 'local' | 'global',
+  fn: (target: string) => Promise<T>
+): Promise<T> {
   const target = await resolveSafeWriteTarget(filePath, scope);
   await mkdir(dirname(target), { recursive: true });
+  return withFileLock(target, diagnostics.SKILLS_CONFIG_LOCK_BUSY, () => fn(target));
+}
+
+async function atomicWriteTarget(target: string, content: string): Promise<void> {
   const tempPath = join(
     dirname(target),
     `.skills-config-${process.pid}-${randomBytes(8).toString('hex')}.tmp`
@@ -222,14 +237,15 @@ async function loadDocumentForEdit(filePath: string): Promise<Document> {
     return parseDocument(`# yaml-language-server: $schema=${CONFIG_SCHEMA_URL}\n{}\n`);
   }
   const content = await readFile(filePath, 'utf-8');
-  const doc: Document = parseDocument(content, { prettyErrors: false });
+  const lineCounter = new LineCounter();
+  const doc: Document = parseDocument(content, { prettyErrors: false, lineCounter });
   if (doc.errors.length > 0) {
     const first = doc.errors[0]!;
-    const pos = first.linePos?.[0];
+    const { line, col } = lineCounter.linePos(first.pos[0]);
     throw diagnostics.SKILLS_CONFIG_PARSE_ERROR({
       path: filePath,
-      line: pos?.line,
-      col: pos?.col,
+      line,
+      col,
       detail: stripTerminalEscapes(first.message).replace(/\s+/g, ' ').trim(),
     });
   }
@@ -244,14 +260,22 @@ async function loadDocumentForEdit(filePath: string): Promise<Document> {
   return doc;
 }
 
+/** Whether `section` holds a map to edit; an empty section (`agents:`) counts as unset. */
+function hasSection(doc: Document, section: string, filePath: string): boolean {
+  const node = doc.get(section, true);
+  if (isMap(node)) return true;
+  if (node == null || (isScalar(node) && node.value === null)) return false;
+  throw diagnostics.SKILLS_CONFIG_PARSE_ERROR({
+    path: filePath,
+    detail: `"${section}" must be a YAML mapping (object)`,
+  });
+}
+
 function serializeDocument(doc: Document): string {
   const output = doc.toString();
   return output.endsWith('\n') ? output : `${output}\n`;
 }
 
-/**
- * Set a single config key in `filePath`, preserving existing YAML comments and formatting.
- */
 export async function setConfigValue(
   filePath: string,
   key: string,
@@ -264,27 +288,34 @@ export async function setConfigValue(
   }
 
   const parsedValue = parseConfigSetValue(key, rawValues);
-  const doc = await loadDocumentForEdit(filePath);
   const pathParts = key.split('.');
 
-  if (pathParts[0] === 'audit' && pathParts.length === 2) {
-    // If `audit` is currently stored as a scalar boolean (e.g. `audit: false`),
-    // expand it to a map while preserving its enabled state.
-    const existingAudit = doc.get('audit');
-    if (typeof existingAudit === 'boolean') {
-      doc.set('audit', doc.createNode({ enabled: existingAudit }));
-    }
-  }
+  return withConfigLock(filePath, options.scope, async (target) => {
+    const doc = await loadDocumentForEdit(target);
 
-  doc.setIn(pathParts, parsedValue);
-  await atomicWriteFile(filePath, serializeDocument(doc), options.scope);
-  return parsedValue;
+    if (pathParts[0] === 'audit' && pathParts.length === 2) {
+      // Expand boolean `audit` to a map before setting nested keys.
+      const existingAudit = doc.get('audit');
+      if (typeof existingAudit === 'boolean') {
+        doc.set('audit', doc.createNode({ enabled: existingAudit }));
+      }
+    }
+
+    const section = pathParts[0]!;
+    if (pathParts.length === 2 && !hasSection(doc, section, target)) {
+      // Comments below an empty `agents:` belong to its null value; carry them over.
+      const empty = doc.get(section, true);
+      const map = doc.createNode({});
+      if (isScalar(empty)) map.comment = empty.comment;
+      doc.set(section, map);
+    }
+
+    doc.setIn(pathParts, parsedValue);
+    await atomicWriteTarget(target, serializeDocument(doc));
+    return parsedValue;
+  });
 }
 
-/**
- * Remove a key from `filePath`, preserving comments and pruning empty parent maps.
- * Returns `true` if the key existed and was removed, `false` otherwise.
- */
 export async function unsetConfigValue(
   filePath: string,
   key: string,
@@ -293,42 +324,47 @@ export async function unsetConfigValue(
   assertValidConfigKey(key);
   if (!existsSync(filePath)) return false;
 
-  const doc = await loadDocumentForEdit(filePath);
   const pathParts = key.split('.');
+  return withConfigLock(filePath, scope, async (target) => {
+    if (!existsSync(target)) return false;
+    const doc = await loadDocumentForEdit(target);
 
-  if (pathParts[0] === 'audit' && pathParts.length === 2) {
-    const existingAudit = doc.get('audit');
-    if (typeof existingAudit === 'boolean') {
-      if (pathParts[1] === 'enabled') {
-        doc.delete('audit');
-        await atomicWriteFile(filePath, serializeDocument(doc), scope);
-        return true;
+    if (pathParts[0] === 'audit' && pathParts.length === 2) {
+      const existingAudit = doc.get('audit');
+      if (typeof existingAudit === 'boolean') {
+        if (pathParts[1] === 'enabled') {
+          doc.delete('audit');
+          await atomicWriteTarget(target, serializeDocument(doc));
+          return true;
+        }
+        return false;
       }
-      return false;
     }
-  }
 
-  const deleted = doc.deleteIn(pathParts);
-  if (!deleted) return false;
+    if (pathParts.length === 2 && !hasSection(doc, pathParts[0]!, target)) return false;
 
-  if (pathParts.length === 2) {
-    const parent = doc.get(pathParts[0]!, true);
-    if (isMap(parent) && parent.items.length === 0) {
-      doc.delete(pathParts[0]!);
+    const deleted = doc.deleteIn(pathParts);
+    if (!deleted) return false;
+
+    if (pathParts.length === 2) {
+      const parent = doc.get(pathParts[0]!, true);
+      if (isMap(parent) && parent.items.length === 0) {
+        doc.delete(pathParts[0]!);
+      }
     }
-  }
 
-  await atomicWriteFile(filePath, serializeDocument(doc), scope);
-  return true;
+    await atomicWriteTarget(target, serializeDocument(doc));
+    return true;
+  });
 }
 
 export function buildStarterConfigTemplate(scope: 'local' | 'global'): string {
   if (scope === 'global') {
     return [
       `# yaml-language-server: $schema=${CONFIG_SCHEMA_URL}`,
-      '# Global skills CLI configuration (~/.config/skills/config.yaml)',
-      '# Local project settings in ./skills.config.yaml override these per key',
-      '# (except global-only keys: scope, telemetry, audit, git).',
+      '# Global skills CLI configuration',
+      '# Project settings take precedence for each key.',
+      '# Only the global config can set scope, telemetry, audit and git.',
       '',
       '# Default scope for commands: project | global',
       '# scope: global',
@@ -354,6 +390,8 @@ export function buildStarterConfigTemplate(scope: 'local' | 'global'): string {
       '# Git clone settings',
       '# git:',
       '#   submodules: same-host   # same-host | all',
+      '#   minimumAge: 0           # minutes, enables verification when positive',
+      '#   verifiedOnly: true      # require GitHub-verified commits',
       '',
       '# Target agent rules',
       '# agents:',
@@ -370,8 +408,8 @@ export function buildStarterConfigTemplate(scope: 'local' | 'global'): string {
 
   return [
     `# yaml-language-server: $schema=${CONFIG_SCHEMA_URL}`,
-    '# Project skills CLI configuration (./skills.config.yaml)',
-    '# Note: global-only keys (scope, telemetry, audit, git) belong in ~/.config/skills/config.yaml.',
+    '# Project skills CLI configuration',
+    '# Set scope, telemetry, audit and git in the global config only.',
     '',
     '# Install method: auto | symlink | copy',
     '# mode: auto',
@@ -402,7 +440,6 @@ export function buildStarterConfigTemplate(scope: 'local' | 'global'): string {
   ].join('\n');
 }
 
-/** Create a starter YAML config file at `filePath`. */
 export async function initConfigFile(
   filePath: string,
   options: { scope: 'local' | 'global'; force?: boolean }
@@ -410,5 +447,10 @@ export async function initConfigFile(
   if (existsSync(filePath) && !options.force) {
     throw diagnostics.SKILLS_CONFIG_FILE_EXISTS({ path: filePath });
   }
-  await atomicWriteFile(filePath, buildStarterConfigTemplate(options.scope), options.scope);
+  await withConfigLock(filePath, options.scope, async (target) => {
+    if (existsSync(target) && !options.force) {
+      throw diagnostics.SKILLS_CONFIG_FILE_EXISTS({ path: filePath });
+    }
+    await atomicWriteTarget(target, buildStarterConfigTemplate(options.scope));
+  });
 }
